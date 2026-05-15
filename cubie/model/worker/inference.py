@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Awaitable, Callable
 
 from cubie.model import GenerationResult, StageProgress
-from cubie.model.worker import looks_like_worker_crash
+from cubie.model.worker import log_cuda_memory_snapshot, looks_like_worker_crash
 from cubie.vram import InferenceAllocation
 
 
@@ -41,6 +41,13 @@ class InferenceMixin:
         if self._gpu_worker is None or self._device_id is None:
             raise RuntimeError(f"model {self.model_id} has no running GPU worker")
 
+        log_cuda_memory_snapshot(
+            self._logger,
+            "model_worker.run_batch.cuda_memory",
+            checkpoint="entry",
+            model_id=self.model_id,
+            device_id=self._device_id,
+        )
         setattr(self, "_inference_busy_holds", self._inference_busy_holds + 1)
         self.touch_last_used()
         try:
@@ -56,6 +63,13 @@ class InferenceMixin:
         finally:
             setattr(self, "_inference_busy_holds", max(self._inference_busy_holds - 1, 0))
             self.touch_last_used()
+            log_cuda_memory_snapshot(
+                self._logger,
+                "model_worker.run_batch.cuda_memory",
+                checkpoint="finally",
+                model_id=self.model_id,
+                device_id=self._device_id,
+            )
 
     async def run_inference(
         self,

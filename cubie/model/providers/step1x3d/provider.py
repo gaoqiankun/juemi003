@@ -356,6 +356,10 @@ class Step1X3DProvider:
         )
         mesh = output.mesh[0] if hasattr(output, "mesh") else output
 
+        if os.getenv("CUBIE_FAKE_OOM") == "shape":
+            torch = importlib.import_module("torch")
+            raise torch.cuda.OutOfMemoryError("CUBIE_FAKE_OOM=shape: CUDA out of memory")
+
         if emit_stage:
             emit_stage("shape")
 

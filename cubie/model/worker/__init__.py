@@ -73,6 +73,87 @@ def maybe_empty_cuda_cache() -> None:
         return
 
 
+def _normalize_cuda_device(device_id: object | None) -> object | None:
+    if device_id is None:
+        return None
+    raw_device = str(device_id).strip()
+    if not raw_device:
+        return None
+    if raw_device.isdigit():
+        return int(raw_device)
+    return raw_device
+
+
+def _call_cuda_memory_fn(func: Any, device: object | None) -> Any:
+    if device is None:
+        return func()
+    try:
+        return func(device)
+    except TypeError:
+        return func()
+
+
+def cuda_memory_snapshot(device_id: object | None = None) -> dict[str, object]:
+    snapshot: dict[str, object] = {
+        "cuda_available": False,
+        "cuda_device": str(device_id) if device_id is not None else None,
+        "cuda_memory_allocated_bytes": None,
+        "cuda_memory_reserved_bytes": None,
+        "cuda_mem_free_bytes": None,
+        "cuda_mem_total_bytes": None,
+    }
+    try:
+        import torch  # type: ignore[import-not-found]
+    except Exception as exc:
+        snapshot["cuda_error"] = f"torch_unavailable:{type(exc).__name__}"
+        return snapshot
+
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None:
+        snapshot["cuda_error"] = "torch_cuda_unavailable"
+        return snapshot
+    try:
+        if not cuda.is_available():
+            return snapshot
+    except Exception as exc:
+        snapshot["cuda_error"] = f"cuda_available_error:{type(exc).__name__}"
+        return snapshot
+
+    device = _normalize_cuda_device(device_id)
+    snapshot["cuda_available"] = True
+    snapshot["cuda_device"] = str(device) if device is not None else None
+    try:
+        snapshot["cuda_memory_allocated_bytes"] = int(
+            _call_cuda_memory_fn(cuda.memory_allocated, device)
+        )
+        snapshot["cuda_memory_reserved_bytes"] = int(
+            _call_cuda_memory_fn(cuda.memory_reserved, device)
+        )
+        free_bytes, total_bytes = _call_cuda_memory_fn(cuda.mem_get_info, device)
+        snapshot["cuda_mem_free_bytes"] = int(free_bytes)
+        snapshot["cuda_mem_total_bytes"] = int(total_bytes)
+    except Exception as exc:
+        snapshot["cuda_error"] = f"cuda_memory_error:{type(exc).__name__}"
+    return snapshot
+
+
+def log_cuda_memory_snapshot(
+    logger: Any,
+    event: str,
+    *,
+    checkpoint: str,
+    model_id: str | None = None,
+    device_id: object | None = None,
+) -> None:
+    logger.info(
+        event,
+        checkpoint=checkpoint,
+        model_id=model_id,
+        device_id=str(device_id) if device_id is not None else None,
+        **cuda_memory_snapshot(device_id),
+    )
+
+
 class _ModelWorkerSchedulerAdapter:
     def __init__(self, owner: "ModelWorker") -> None:
         self._owner = owner
@@ -102,11 +183,27 @@ class _ModelWorkerSchedulerAdapter:
         progress_cb=None,
     ) -> list[GenerationResult]:
         callback = cast(Callable[[StageProgress], Awaitable[None] | None] | None, progress_cb)
-        return await self._owner.run_batch(
-            batch=prepared_inputs,
-            options=options,
-            progress_cb=callback,
+        log_cuda_memory_snapshot(
+            self._owner._logger,
+            "model_worker.adapter_run_batch.cuda_memory",
+            checkpoint="entry",
+            model_id=self._owner.model_id,
+            device_id=self._owner.device_id,
         )
+        try:
+            return await self._owner.run_batch(
+                batch=prepared_inputs,
+                options=options,
+                progress_cb=callback,
+            )
+        finally:
+            log_cuda_memory_snapshot(
+                self._owner._logger,
+                "model_worker.adapter_run_batch.cuda_memory",
+                checkpoint="finally",
+                model_id=self._owner.model_id,
+                device_id=self._owner.device_id,
+            )
 
 
 # Public types above are imported by submodules during package initialization.
@@ -118,6 +215,8 @@ __all__ = (
     "GPUWorkerFactory",
     "ModelWorker",
     "looks_like_worker_crash",
+    "cuda_memory_snapshot",
+    "log_cuda_memory_snapshot",
     "maybe_empty_cuda_cache",
     "normalize_model_name",
     "normalize_optional_vram_mb",

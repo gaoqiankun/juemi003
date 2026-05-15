@@ -31,7 +31,7 @@ Branch: dev
 
 ## Progress
 
-- [ ] **M1** — 诊断与数据采集
+- [x] **M1** — 诊断与数据采集(A/C 结论待 deploy GPU 复跑)
 - [ ] **M2** — 设计文档对齐
 - [ ] **M3.1** — 状态机 retry 语义
 - [ ] **M3.2** — 运行时 OOM 触发显式驱逐
@@ -71,6 +71,30 @@ Branch: dev
 - `cubie/model/worker/__init__.py`(埋点)
 - `tests/integration/test_oom_repro.py`(新增)
 - provider pipeline 三个目录(只读 audit,不改代码)
+
+### M1 Outcome (2026-05-15)
+
+**Done**:
+- 埋点合入 5 处:`gpu_stage.py` 三 checkpoint(caught / after_empty_cache / before_retry)+ `worker/__init__.py` adapter entry/finally + `worker/inference.py` ModelWorker.run_batch entry/finally
+- 新增 `cuda_memory_snapshot()` / `log_cuda_memory_snapshot()` 公共 helper(`cubie/model/worker/__init__.py`),defensive 处理 torch 不可用 / CUDA 不可用 / 调用异常
+- `tests/integration/test_oom_repro.py` 同时是 pytest 用例 + 可独立运行的 repro 脚本(本机用 fake torch / fake CUDA 跑出确定性数据)
+- Step1X3DProvider 加 `CUBIE_FAKE_OOM=shape` env hook(4 行,默认行为不变)
+- 三个 provider pipeline 静态 audit 完成,产出漏引用候选清单(见 M1 报告 B 段)
+
+**结论**:
+- **A 进程显存是否回落到「只剩权重」** → 本机无 torch / CUDA,**unknown**,待 deploy 复跑
+- **B 漏引用候选** → step1x3d 最严重(`differentiable_renderer/mesh_render.py` 的 `self.mesh_copy/vtx_pos/pos_idx/vtx_uv/uv_idx/tex` + `texture_sync/project.py` 一组 mesh/cameras/renderer/cos_maps/gradient_maps);hunyuan3d 同源 mesh_render + DMC dmc 字段;trellis2 最干净
+- **C empty_cache 实际效果** → 本机 fake 数据 free +50 / reserved −40,真实 GPU 数据待 deploy 复跑
+
+**审查记录**:
+- 双层埋点(adapter + inference)目前保留作诊断冗余,M3 收敛时可去重
+- AC1.1–1.4 全部通过(`301 passed` / ruff clean)
+- 报告 `.ai/tmp/report-vram-oom-hardening-m1.md`(commit 后由 `dotai clean` 清掉)
+
+**遗留(进入 M2 / M3 前注意)**:
+- M3.3 是否执行取决于 deploy 机 A 结论;在那之前 M3.3 标为「条件触发」不变
+- M2 起草 D-VRAM-1 / D-VRAM-2 ADR 时可直接引用本 M1 audit B 段作为「provider 中间状态确实存在」的依据
+- 后续真实 GPU 复现脚本可复用 `tests/integration/test_oom_repro.py` 的结构,只需替换 `_FakeCuda` / `_install_fake_torch` 为真实环境
 
 ---
 

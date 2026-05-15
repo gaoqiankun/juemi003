@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import traceback
 
-from cubie.model.worker import ModelWorker
+from cubie.model.worker import ModelWorker, log_cuda_memory_snapshot
 from cubie.stage import BaseStage
 from cubie.task import RequestSequence, TaskStatus
 from cubie.vram import InferenceLease
@@ -74,12 +74,33 @@ class GPUStageMixin:
 
             if not looks_like_oom(first_error):
                 raise
+            log_cuda_memory_snapshot(
+                self._logger,
+                "oom_retry.cuda_memory",
+                checkpoint="caught",
+                model_id=sequence.model,
+                device_id=lease.allocation.device_id,
+            )
 
         bump_target_mb = model_worker.resolve_oom_bump_target_mb()
         await model_worker.apply_oom_bump_target_mb(bump_target_mb)
         model_worker.empty_cuda_cache()
+        log_cuda_memory_snapshot(
+            self._logger,
+            "oom_retry.cuda_memory",
+            checkpoint="after_empty_cache",
+            model_id=sequence.model,
+            device_id=lease.allocation.device_id,
+        )
         await lease.bump_and_retry_once(bump_target_mb)
         await model_worker.apply_inference_allocation(lease.allocation)
+        log_cuda_memory_snapshot(
+            self._logger,
+            "oom_retry.cuda_memory",
+            checkpoint="before_retry",
+            model_id=sequence.model,
+            device_id=lease.allocation.device_id,
+        )
         return await gpu_stage.run(sequence, on_update=self.publish_update)
 
     async def mark_stage_failed(
