@@ -32,7 +32,7 @@ Branch: dev
 ## Progress
 
 - [x] **M1** — 诊断与数据采集(A/C 结论待 deploy GPU 复跑)
-- [ ] **M2** — 设计文档对齐
+- [x] **M2** — 设计文档对齐
 - [ ] **M3.1** — 状态机 retry 语义
 - [ ] **M3.2** — 运行时 OOM 触发显式驱逐
 - [ ] **M3.3** — Provider 漏引用清理(M1 确认后)
@@ -124,6 +124,23 @@ Branch: dev
 - `docs/vram-management.md`
 - `.ai/vram-management-design.md`
 - `.ai/decisions.md`
+
+### M2 Outcome (2026-05-15)
+
+**Done**:
+- `docs/vram-management.md` §1 表格 / §3 Allocator + Pipeline 示例 / §6 OOM 自愈整段 / §10 已知局限同步:`run_inference_only` retry 边界,先 `evict_idle_peers_on` 再 `bump_and_retry_once`,M7.1 后不再持久化 EMA。
+- `.ai/vram-management-design.md` 头部增 2026-05-15 amendment 标记;§1 架构图、§3 Allocator 接口、§3.5 OOM 自愈流程、§3.4 成功路径 EMA 段、§inference_vram_mb 来源 / 成功 / OOM 三段、§10 已知局限全部对齐 M2 决策。
+- `.ai/decisions.md` 新增 D-VRAM-1(运行时 OOM 先驱逐再 bump,supersede `_persist_estimate` / EMA 写回)与 D-VRAM-2(retry 重跑 `worker.run_batch`,不重跑 stage)两条 ADR。
+
+**Acceptance**:
+- AC2.1 PASS — 三文件互相引用一致(同套 API 名 / 同套 OOM 顺序),无遗留矛盾叙述。
+- AC2.2 PASS — D-VRAM-1 / D-VRAM-2 各出现 1 次,编号唯一。
+- AC2.3 PASS — Worker 报告里这一项 FAIL 来自不相关旧 plan `2026-04-15-model-loading-refactor.md` 的 `Date:` / `Status:` 头缺失;Orchestrator 用 quickfix 顺手补两行 frontmatter 后 `dotai plan lint` → `All plans OK`。
+
+**遗留(进入 M3.1 / M3.2 前注意)**:
+- D-VRAM-1 / D-VRAM-2 已成 M3.1 / M3.2 的 contract;实现 Worker prompt 必须显式引用 ADR 编号,不得改设计。
+- `apply_oom_bump_target_mb` / `run_inference_only` 是 M3.1 / M3.2 即将引入的新 API 名,目前只在文档里出现;实现时若需改名,先回头修文档。
+- M3.3 仍按 M1 条件触发原则等待 deploy GPU 上的 A/C 结论。
 
 ---
 

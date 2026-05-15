@@ -1,6 +1,6 @@
 # VRAM Management — 完整设计
 
-Date: 2026-04-17 (initial) · 2026-04-18 (amended: inference lease)
+Date: 2026-04-17 (initial) · 2026-04-18 (amended: inference lease) · 2026-05-15 (amended: OOM retry hardening)
 Status: design
 
 以本文为显存管理系统的设计基准。任何涉及显存管理的代码修改，须先对照本文。
@@ -47,7 +47,8 @@ Status: design
 ┌────────────────────┴────────────────────────────────┐
 │      Pipeline / Task Coordinator（任务协调层）        │
 │  • 持有 InferenceLease，覆盖 gpu + export 两个 stage   │
-│  • OOM 捕获 → 调 lease.bump_and_retry_once()           │
+│  • OOM 捕获 → evict idle peer → bump lease           │
+│  • retry 边界只覆盖 run_batch                         │
 │  • 正常/异常路径均由 lease context manager 释放        │
 └─────────────────────────────────────────────────────┘
 ```
@@ -95,6 +96,15 @@ class VRAMAllocator:
         返回 InferenceAllocation(inference_allocation_id,
                                   weight_allocation_id, device_id)。
         weight_allocation_id 非空表示需要迁移。
+        """
+
+    async def evict_idle_peers_on(
+        self, *, device_id: str, requester_model_id: str
+    ) -> list[str]:
+        """
+        运行时 OOM 自愈入口。只在 device_id 上找 idle peer，排除 requester、
+        inference busy、正在 evict 的 worker；逐个调用 evict_worker，返回成功
+        驱逐的 model_id 列表。调用方不需要了解 booking-time 候选筛选细节。
         """
 
     # ── Lease 工厂（2026-04-18 新增，推荐入口）───────────────────────
@@ -250,29 +260,47 @@ POST /api/admin/models/{id}/unload
         └──────────────────────────────────────────────┘
   → lease 正常退出 → __aexit__ 调 release_inference
   → Pipeline 调 worker.apply_successful_inference_measurement()
-      → Worker 更新自身 inference_vram_mb（不允许向下 EMA）
+      → Worker 记录 observed peak / drift metric,不写回 manifest hint
   → Pipeline 设置 worker._inference_busy = False
 ```
 
-### 3.5 推理流程（OOM 自愈路径 · 2026-04-18 修订）
+### 3.5 推理流程（OOM 自愈路径 · 2026-05-15 修订）
 
 ```
 lease 块内 worker.run_batch() 抛出 OOM
   → Pipeline 捕获
   → 调 worker.resolve_oom_bump_target_mb() 算新估算
-  → 调 worker.update_inference_estimate(bump_target)（直接替换，持久化）
   → 调 torch.cuda.empty_cache()
+  → 调 allocator.evict_idle_peers_on(
+        device_id=lease.allocation.device_id,
+        requester_model_id=model_id,
+    )
+      → 同卡 idle peer 被显式驱逐;无 peer 时返回空列表,继续降级重试
+  → 调 worker.apply_oom_bump_target_mb(bump_target)
+      → 只更新当前 worker 进程内 hint,不持久化 DB / manifest
   → 调 lease.bump_and_retry_once(bump_target)
       → lease 内部：release_inference(old) → request_inference(new)
-      → Allocator 可能驱逐其他 idle 模型
-  → Pipeline 重试 worker.run_batch() 一次
+  → Pipeline 只重试 worker.run_batch() 一次
       成功 → 走 export stage，最后同 3.4 收尾
       OOM  → 任务失败，lease __aexit__ 自动 release，_inference_busy = False
+```
 
 关键保证：lease 在任何路径下都会 release，不会出现漏 release 的情况。
 OOM bump 不脱离 lease 对象 —— 旧 allocation 释放和新 allocation 申请在
 lease 内部完成，外部只看到"同一个 lease 从 A 切到 B"。
-```
+
+运行时 OOM 的驱逐必须发生在同一个 lease 块内、`bump_and_retry_once` 之前。
+booking-time 预订只知道 manifest inference hint；当 hint 偏低时，初始
+booking 可能通过，但真实 kernel allocation 才暴露物理显存不足。此时先驱逐
+同卡 idle peer,再用 bump target 重订 allocation,才能把 retry 从"账本数字变大"
+变成"物理显存也腾出来"。
+
+retry 边界是 `worker.run_batch()`，不是整个 GPU stage。GPU stage 的 setup、
+slot acquire、`transition_to(gpu_queued)` 等前置动作已经发生，retry 时不得重跑；
+否则任务可能从 `gpu_shape` / `gpu_material` 倒退到 `gpu_queued`，违反状态机
+单调性，也会让客户端看到进度倒退。实现上应把 GPU stage 拆出可单独调用的
+run_batch 执行段，OOM retry 只调用该执行段；重复进入同一个 GPU sub-status
+应是 noop。
 
 ### 3.6 推理流程（迁移路径 · 2026-04-18 修订）
 
@@ -386,15 +414,25 @@ if actual > stored:
 
 ### inference_vram_mb
 
-成功路径（不允许向下 EMA）：
+来源：
 ```
-peak = max_memory_allocated() - baseline
-new  = max(round(0.7*stored + 0.3*peak), peak)
+manifest.inference_vram_mb
+  or max(manifest.vram_mb - manifest.weight_vram_mb, 1)
+  or provider fallback
 ```
 
-OOM 路径（直接替换）：
+成功路径（M7.1 后不再 EMA 写回）：
 ```
-new = max(memory_reserved(), stored * 1.5)
+peak = consume_latest_inference_peak_mb()
+record_vram_observation(model, "inference", peak, manifest_hint)
+# peak > manifest_hint 时 inc cubie_vram_drift_detected_total
+```
+
+OOM 路径（进程内 hint,不持久化）：
+```
+bump_target = max(current_runtime_hint * 1.5, 1)
+apply_oom_bump_target_mb(bump_target)
+# 不写 DB / manifest；漂移通过 metrics 暴露
 ```
 
 ---
@@ -422,7 +460,8 @@ new = max(memory_reserved(), stored * 1.5)
 ## 10. 已知局限
 
 - 推理中外部进程突增：唯一防线是 safety_margin + 回路 3 下次校准
-- 推理估算永远无法精确：EMA 收敛到典型场景均值，极端 batch 仍可能超出
+- 推理估算永远无法精确：manifest hint 是声明值，进程内 OOM hint 只覆盖当前
+  worker 生命周期；极端 batch 仍可能超出，靠 OOM 自愈和 drift metric 暴露
 - 单 GPU 无处迁移：迁移失败后任务失败，正确行为
 
 ---

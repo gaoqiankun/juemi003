@@ -93,7 +93,7 @@ Cubie 把显存管理拆成三个独立角色,各管一件事:
 |---|---|---|
 | **生命周期** | 模型加载后驻留,直到卸载 | 单次任务开始到结束 |
 | **大小** | 模型静态属性(~16 GB / Trellis2) | 动态、依赖输入(~5 GB) |
-| **可预测性** | 加载后测一次就固定 | EMA 估算 + OOM 自愈修正 |
+| **可预测性** | 加载后测一次就固定 | manifest hint + 进程内 OOM hint + OOM 自愈 |
 | **拥有者** | Model Worker | **Pipeline 协调层(via Lease)** |
 | **申请者** | Model Worker 自己 | Pipeline 代替 Worker 申请 |
 
@@ -206,6 +206,11 @@ class VRAMAllocator:
         self, *, model_id: str, estimate_mb: int, weight_mb: int
     ) -> InferenceLease:
         """推荐入口。内部调 request_inference,把 allocation 包成 Lease。"""
+
+    async def evict_idle_peers_on(
+        self, *, device_id: str, requester_model_id: str
+    ) -> list[str]:
+        """运行时 OOM 后显式驱逐同卡 idle peer。"""
 ```
 
 Pipeline 层使用:
@@ -218,11 +223,17 @@ async with allocator.reserve_for_task(
     weight_mb=worker.weight_vram_mb,
 ) as lease:
     try:
-        await gpu_stage.run(sequence)          # 推理,mesh 产生在 CUDA
+        await gpu_stage.run_inference_only(sequence)  # 推理,mesh 产生在 CUDA
     except OOMError:
         bump = worker.resolve_oom_bump_target_mb()
+        worker.empty_cuda_cache()
+        await allocator.evict_idle_peers_on(
+            device_id=lease.allocation.device_id,
+            requester_model_id=sequence.model,
+        )
+        await worker.apply_oom_bump_target_mb(bump)
         await lease.bump_and_retry_once(bump)
-        await gpu_stage.run(sequence)
+        await gpu_stage.run_inference_only(sequence)
     await export_stage.run(sequence)            # .cpu() 转换在这里
 # lease 自动 release,此时 CUDA 已经真实回收
 ```
@@ -239,6 +250,7 @@ class ModelWorker:
     # 新增 / 公开
     def estimate_inference_mb(self, options) -> int: ...
     def resolve_oom_bump_target_mb(self) -> int: ...
+    async def apply_oom_bump_target_mb(self, target_mb) -> None: ...
     async def apply_successful_inference_measurement(self) -> None: ...
 
     # 删除
@@ -283,20 +295,20 @@ OOM 变体见下一节。
 
 ## 6. OOM 自愈
 
-推理显存估算不可能 100% 准确——模型在某些罕见输入下会比 EMA 估算多要 30%。
-Cubie 的应对策略是 **一次性自愈重试**:
+推理显存估算不可能 100% 准确——模型在某些罕见输入下会比 manifest
+声明的 inference hint 多要 30%。Cubie 的应对策略是 **一次性自愈重试**:
 
 ```
 lease 块内 worker.run_batch() 抛 torch.cuda.OutOfMemoryError
   → Pipeline 捕获 OOM
   → worker.resolve_oom_bump_target_mb()
-      返回 max(memory_reserved(), current_estimate * 1.5)
-  → worker.update_inference_estimate(bump_target)
-      持久化到 DB,下次不再低估
+      返回基于当前进程内 hint 的 bump target
   → torch.cuda.empty_cache()
+  → allocator.evict_idle_peers_on(lease.device, requester_model)
+      显式驱逐同卡 idle peer,给真实 runtime peak 腾空间
   → lease.bump_and_retry_once(bump_target)
       内部:allocator.release_inference(old) → request_inference(new)
-      Allocator 可能在此刻驱逐其他 idle 模型
+      使用 bump 后的进程内 hint 重新预订
   → Pipeline 重试 worker.run_batch()
       成功 → 进入 export stage(正常路径)
       二次 OOM → 任务失败,lease __aexit__ 自动 release
@@ -304,14 +316,20 @@ lease 块内 worker.run_batch() 抛 torch.cuda.OutOfMemoryError
 
 设计上的关键点:
 
-- **估算只升不降**: `update_inference_estimate` 不允许向下 EMA。否则会出现
-  "一次极端输入 → 估算跳高 → 随后几个正常任务把估算 EMA 拉回低 → 再遇到那种
-  输入又 OOM" 的死循环。
+- **不再持久化 EMA**: M7.1 已删除 `update_inference_estimate` 的 DB /
+  manifest 写回路径。OOM bump 只作为当前 worker 进程内的 runtime hint,
+  不改 manifest 声明值。成功推理后的真实峰值只通过
+  `cubie_vram_observed_mb` / `cubie_vram_drift_detected_total` 暴露 drift,
+  由运维或后续 manifest 调整闭环处理。
+- **先驱逐再 bump**: booking-time 预订基于 manifest hint,如果 hint 偏低,
+  真正的不足只会在 runtime OOM 暴露。OOM 捕获后必须先显式驱逐同卡 idle
+  peer,再 bump lease,否则只是用更大的数字重订同一张已经没有物理余量的卡。
 - **Bump 在 Lease 内完成**: 旧 allocation 的 release 和新 allocation 的
   request 都在同一个 lease 对象里。外部只看到"同一个 lease 从 A 切到 B",
   不会出现"旧 allocation 漏 release"的窗口。
 - **一次机会**: 不做无限重试。如果 bump 后还 OOM,说明估算修正幅度不够,
-  任务失败抛给上层,下一次 EMA 会进一步上调。
+  任务失败抛给上层,通过 drift metric 暴露 manifest hint 偏低或 provider
+  中间状态未释放的问题。
 
 ---
 
@@ -413,8 +431,9 @@ Lease 在 pipeline 层持有,新增 stage 只需要放进同一个 `async with` 
 
 - **推理中外部进程突增**: safety_margin 能挡住小波动,突增超过 margin 只能
   靠下次 external baseline 探针追上——中间会有一次 OOM 的可能
-- **推理估算永远不精确**: EMA 收敛到典型分布,极端 batch size 或高分辨率仍
-  可能超出。OOM 自愈是唯一兜底
+- **推理估算永远不精确**: manifest hint 是声明值,进程内 OOM hint 也只能
+  覆盖当前 worker 生命周期;极端 batch size 或高分辨率仍可能超出。OOM 自愈
+  和 drift metric 是兜底
 - **单 GPU 无处迁移**: 迁移失败 = 任务失败。单卡部署接受这个行为
 - **并发任务 peak 叠加**: `max_tasks_per_slot > 1` 时两个任务的推理峰值叠加
   超出 booking,Allocator 不知道,需要运营方保守配置

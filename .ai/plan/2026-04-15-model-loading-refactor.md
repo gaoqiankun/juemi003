@@ -1,7 +1,7 @@
 # Model Loading Architecture Refactor
 
-**status**: backlog  
-**created**: 2026-04-15  
+Status: backlog
+Date: 2026-04-15
 **priority**: high
 
 ## Background

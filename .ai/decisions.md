@@ -5,6 +5,29 @@
 
 ---
 
+## 2026-05-15
+
+- **D-VRAM-1 — 运行时 OOM 必须先驱逐再 bump lease**（plan: `2026-05-15-vram-oom-hardening.md` M2/M3.2）：
+  决策：`worker.run_batch()` 在 lease 块内抛 OOM 后，Pipeline 必须先调用
+  `allocator.evict_idle_peers_on(device_id=lease.allocation.device_id, requester_model_id=sequence.model)`，
+  再调用 `lease.bump_and_retry_once(bump_target)`。候选只限同卡 idle peer，排除 requester、
+  inference busy 和正在 evict 的 worker；无 peer 时记录可观测结果后仍允许走 bump 降级路径。
+  理由：booking-time 预订算法基于 manifest inference hint，hint 偏低时初始 booking
+  可能通过，真实需求只能在 runtime kernel allocation 期间暴露。只 bump lease 会让账本
+  数字变大，但不一定释放同卡物理显存；先驱逐 idle peer 才能把 retry 变成可自愈路径。
+  影响：M3.2 新增 allocator 公开驱逐方法，并在 OOM retry 路径记录 evicted / no_peer / fail
+  等观测信号。M7.1 后不恢复 EMA 写回，manifest hint 漂移继续通过
+  `cubie_vram_drift_detected_total` 暴露；本条 supersede 早期 `_persist_estimate` / EMA
+  写回相关表述。
+
+- **D-VRAM-2 — OOM retry 重跑 `run_batch`，不重跑整个 GPU stage**（plan: `2026-05-15-vram-oom-hardening.md` M2/M3.1）：
+  决策：OOM 自愈 retry 的边界是推理执行段 `worker.run_batch()`；不得重新执行整个
+  GPU stage 的 setup、slot acquire 或 `transition_to(gpu_queued)` 等前置状态动作。
+  理由：任务状态机必须单调。生产触发的 `gpu_shape → gpu_queued` 违法转移来自 retry
+  重跑整个 stage；即使状态机放宽，客户端也会看到进度从后续 GPU sub-status 倒退到排队态。
+  实现依据：M3.1 应把 GPU stage 拆出可独立 retry 的 run_batch 执行段，进度回调重复进入
+  当前 status 时做 noop，retry 成功后继续走后续 GPU sub-status 和 export。
+
 ## 2026-05-08
 
 - **M6.1 — Admin manifest API 落地(plan: `2026-05-06-model-manifest.md` M6.1)**:
