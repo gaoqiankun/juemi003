@@ -1,0 +1,41 @@
+manifest_version: 1
+id: step1x3d
+provider_type: step1x3d
+display_name: Step1X-3D
+version: "1.0"
+description: Step1X-3D image-to-3D provider
+default_enabled: false
+default_default: false
+components:
+  - id: main_weights
+    source:
+      kind: hf_repo
+      repo: stepfun-ai/Step1X-3D
+      revision: main
+    target: weights/
+  - id: sdxl-base-1.0
+    source:
+      kind: dep_ref
+      dep_id: sdxl-base-1.0
+    target: dependencies/sdxl-base-1.0/
+  - id: sdxl-vae-fp16
+    source:
+      kind: dep_ref
+      dep_id: sdxl-vae-fp16
+    target: dependencies/sdxl-vae-fp16/
+  - id: birefnet
+    source:
+      kind: dep_ref
+      dep_id: birefnet
+    target: dependencies/birefnet/
+inference:
+  vram_mb: 27000
+  weight_vram_mb: 18000
+  inference_vram_mb: 9000
+dependencies:
+  - dep_id: sdxl-base-1.0
+    role: texture_base
+  - dep_id: sdxl-vae-fp16
+    role: texture_vae
+  - dep_id: birefnet
+    role: rmbg

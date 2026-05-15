@@ -1,0 +1,41 @@
+manifest_version: 1
+id: trellis2
+provider_type: trellis2
+display_name: TRELLIS2
+version: "2024.10"
+description: TRELLIS2 image-to-3D provider
+default_enabled: true
+default_default: true
+components:
+  - id: main_weights
+    source:
+      kind: hf_repo
+      repo: microsoft/TRELLIS.2-4B
+      revision: main
+    target: weights/
+  - id: trellis-image-large
+    source:
+      kind: dep_ref
+      dep_id: trellis-image-large
+    target: dependencies/trellis-image-large/
+  - id: dinov3-vitl16
+    source:
+      kind: dep_ref
+      dep_id: dinov3-vitl16
+    target: dependencies/dinov3-vitl16/
+  - id: rmbg-2.0
+    source:
+      kind: dep_ref
+      dep_id: rmbg-2.0
+    target: dependencies/rmbg-2.0/
+inference:
+  vram_mb: 24000
+  weight_vram_mb: 16000
+  inference_vram_mb: 8000
+dependencies:
+  - dep_id: trellis-image-large
+    role: sparse_structure_decoder
+  - dep_id: dinov3-vitl16
+    role: image_encoder
+  - dep_id: rmbg-2.0
+    role: rmbg

@@ -15,10 +15,15 @@ from cubie.model.base import (
     ProviderDependency,
     StageProgress,
 )
+from cubie.model.manifest import ResolvedManifest
 from cubie.model.providers.hunyuan3d.pipeline.shape import (
     Hunyuan3DDiTFlowMatchingPipeline,
 )
 from cubie.model.providers.hunyuan3d.pipeline.texture import Hunyuan3DPaintPipeline
+from cubie.model.providers.manifest import (
+    assert_declared_components_available,
+    require_component_local_path,
+)
 
 # ---------------------------------------------------------------------------
 # Mock provider
@@ -36,14 +41,18 @@ class MockHunyuan3DProvider:
         self._stage_delay_seconds = max(stage_delay_ms, 0) / 1000
 
     @classmethod
-    def from_pretrained(
+    def declared_components(cls) -> frozenset[str]:
+        return frozenset({"main_weights"})
+
+    @classmethod
+    def from_manifest(
         cls,
-        model_path: str,
-        dep_paths: dict[str, str] | None = None,
+        manifest: ResolvedManifest,
+        *,
+        stage_delay_ms: int = 60,
     ) -> "MockHunyuan3DProvider":
-        _ = model_path
-        _ = dep_paths
-        return cls()
+        assert_declared_components_available(cls, manifest)
+        return cls(stage_delay_ms=stage_delay_ms)
 
     def estimate_weight_vram_mb(self, options: dict[str, Any]) -> int:
         _ = options
@@ -140,14 +149,16 @@ class Hunyuan3DProvider:
         return []
 
     @classmethod
-    def from_pretrained(
-        cls,
-        model_path: str,
-        dep_paths: dict[str, str] | None = None,
-    ) -> "Hunyuan3DProvider":
-        _ = dep_paths
+    def declared_components(cls) -> frozenset[str]:
+        return frozenset({"main_weights"})
+
+    @classmethod
+    def from_manifest(cls, manifest: ResolvedManifest) -> "Hunyuan3DProvider":
+        assert_declared_components_available(cls, manifest)
+        model_path = require_component_local_path(manifest, "main_weights")
         report, shape_pipeline, texture_pipeline = cls.inspect_runtime_full(
-            model_path, load_pipeline=True,
+            model_path,
+            load_pipeline=True,
         )
         if shape_pipeline is None or texture_pipeline is None:
             raise ModelProviderConfigurationError(
@@ -160,11 +171,17 @@ class Hunyuan3DProvider:
         )
 
     @classmethod
+    def metadata_only_from_manifest(
+        cls,
+        manifest: ResolvedManifest,
+    ) -> "Hunyuan3DProvider":
+        assert_declared_components_available(cls, manifest)
+        return cls.metadata_only(require_component_local_path(manifest, "main_weights"))
+
+    @classmethod
     def metadata_only(cls, model_path: str) -> "Hunyuan3DProvider":
-        if not model_path:
-            raise ModelProviderConfigurationError(
-                "MODEL_PATH is required for real provider mode"
-            )
+        if not str(model_path).strip():
+            raise ModelProviderConfigurationError("HunYuan3D-2 model_path is required")
         _, model_reference = cls.resolve_model_reference(model_path)
         return cls(
             shape_pipeline=None,

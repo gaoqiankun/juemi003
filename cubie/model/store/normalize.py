@@ -13,9 +13,7 @@ def utcnow_iso() -> str:
 def row_to_dict(row: aiosqlite.Row) -> dict:
     config = json.loads(row["config_json"]) if row["config_json"] else {}
     vram_gb = normalize_vram_gb(row["vram_gb"])
-    weight_vram_mb = normalize_optional_vram_mb(row["weight_vram_mb"])
-    inference_vram_mb = normalize_optional_vram_mb(row["inference_vram_mb"])
-    weight_source = normalize_weight_source(row["weight_source"])
+    manifest_json = normalize_optional_text(row["manifest_json"])
     download_status = normalize_download_status(row["download_status"])
     download_progress = normalize_download_progress(row["download_progress"])
     download_speed_bps = normalize_download_speed_bps(row["download_speed_bps"])
@@ -26,7 +24,6 @@ def row_to_dict(row: aiosqlite.Row) -> dict:
         "provider_type": str(row["provider_type"]),
         "display_name": str(row["display_name"]),
         "model_path": str(row["model_path"]),
-        "weight_source": weight_source,
         "download_status": download_status,
         "download_progress": download_progress,
         "download_speed_bps": download_speed_bps,
@@ -36,8 +33,7 @@ def row_to_dict(row: aiosqlite.Row) -> dict:
         "is_default": bool(row["is_default"]),
         "min_vram_mb": int(row["min_vram_mb"]),
         "vram_gb": vram_gb,
-        "weight_vram_mb": weight_vram_mb,
-        "inference_vram_mb": inference_vram_mb,
+        "manifest_json": manifest_json,
         "config": config,
         "created_at": str(row["created_at"]),
         "updated_at": str(row["updated_at"]),
@@ -65,13 +61,6 @@ def normalize_optional_vram_mb(value: object) -> int | None:
         return None
     if normalized < 0:
         return None
-    return normalized
-
-
-def normalize_weight_source(value: object) -> str:
-    normalized = str(value or "huggingface").strip().lower()
-    if normalized not in {"huggingface", "url", "local"}:
-        return "huggingface"
     return normalized
 
 

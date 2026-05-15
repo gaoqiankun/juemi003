@@ -14,8 +14,6 @@ from cubie.vram import VRAMAllocator, WeightAllocation
 class _ModelStoreProtocol(Protocol):
     async def get_model(self, model_id: str) -> dict[str, Any] | None: ...
 
-    async def update_model(self, model_id: str, **updates: object) -> dict[str, Any] | None: ...
-
 
 class _ModelRuntimeProtocol(Protocol):
     model_name: str
@@ -129,8 +127,6 @@ __all__ = (
 
 class ModelWorker(LifecycleMixin, InferenceMixin, VRAMEstimateMixin):
     _EVICT_POLL_SECONDS = 0.05
-    _INFERENCE_EMA_OLD_WEIGHT = 0.7
-    _INFERENCE_EMA_NEW_WEIGHT = 0.3
 
     def __init__(
         self,
@@ -155,7 +151,6 @@ class ModelWorker(LifecycleMixin, InferenceMixin, VRAMEstimateMixin):
         self._runtime: _ModelRuntimeProtocol | None = None
         self._runtime_adapter = _ModelWorkerSchedulerAdapter(self)
         self._load_lock = asyncio.Lock()
-        self._last_inference_peak_mb: int | None = None
         self._last_used_tick = time.monotonic_ns()
 
     @property

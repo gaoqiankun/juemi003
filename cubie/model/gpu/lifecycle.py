@@ -7,8 +7,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-import structlog
-
+from cubie.core.observability.metrics import record_vram_observation
 from cubie.model import (
     GenerationResult,
     ModelProviderConfigurationError,
@@ -20,7 +19,6 @@ from cubie.model.gpu.worker_main import worker_process_main
 
 ProgressCallback = Callable[[StageProgress], Awaitable[None] | None]
 _RESPONSE_QUEUE_POLL_TIMEOUT_SECONDS = 1.0
-_logger = structlog.get_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -159,6 +157,13 @@ class ProcessGPUWorkerLifecycleMixin:
             if weight_allocated_mb is not None
             else None
         )
+        if self._startup_weight_mb is not None:
+            record_vram_observation(
+                self._model_name,
+                "weight",
+                self._startup_weight_mb,
+                self.manifest_weight_vram_mb(),
+            )
         if self._startup_future is not None and not self._startup_future.done():
             self._startup_future.set_result(None)
 
@@ -212,17 +217,21 @@ class ProcessGPUWorkerLifecycleMixin:
         self._pending.pop(request_id, None)
 
     def record_inference_measurement(self, peak_mb: int) -> None:
-        if self._measurement_callback is None:
-            return
         try:
-            self._measurement_callback(self._model_name, self.device_id, peak_mb)
-        except Exception as exc:
-            _logger.warning(
-                "inference_measure.callback_failed",
-                model_name=self._model_name,
-                device_id=self.device_id,
-                error=str(exc),
-            )
+            self._last_inference_peak_mb = max(int(peak_mb), 0)
+        except (TypeError, ValueError):
+            self._last_inference_peak_mb = None
+
+    def consume_latest_inference_peak_mb(self) -> int | None:
+        peak_mb = self._last_inference_peak_mb
+        self._last_inference_peak_mb = None
+        return peak_mb
+
+    def manifest_weight_vram_mb(self) -> int | None:
+        manifest = self._process_config.manifest
+        if manifest is None:
+            return None
+        return manifest.inference.weight_vram_mb
 
     def fail_startup_and_pending(self, error_message: str) -> None:
         if self._startup_future is not None and not self._startup_future.done():

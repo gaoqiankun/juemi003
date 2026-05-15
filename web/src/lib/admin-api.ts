@@ -205,37 +205,6 @@ export interface RawAdminModelsResponse {
 
 export type DepDownloadStatus = "done" | "downloading" | "error" | "pending";
 
-export interface DepInstance {
-  id: string;
-  dep_type: string;
-  hf_repo_id: string;
-  display_name: string;
-  weight_source: "huggingface" | "local" | "url";
-  dep_model_path?: string;
-  download_status: DepDownloadStatus;
-  download_progress: number;
-  download_speed_bps: number;
-  resolved_path?: string;
-  download_error?: string;
-}
-
-export interface ProviderDepType {
-  dep_type: string;
-  hf_repo_id: string;
-  description: string;
-  instances: DepInstance[];
-}
-
-export interface DepAssignment {
-  instance_id?: string;
-  new?: {
-    instance_id: string;
-    display_name: string;
-    weight_source: "huggingface" | "local" | "url";
-    dep_model_path: string;
-  };
-}
-
 export interface RawDepStatus {
   dep_id?: string;
   instance_id?: string;
@@ -297,10 +266,6 @@ export const fetchModels = (includePending = false) =>
   adminFetch<RawAdminModelsResponse>(
     includePending ? "/api/admin/models?include_pending=true" : "/api/admin/models",
   );
-export const fetchProviderDeps = (providerType: string): Promise<ProviderDepType[]> =>
-  adminFetch<ProviderDepType[]>(
-    `/api/admin/providers/${encodeURIComponent(providerType)}/deps`,
-  );
 export async function fetchModelDeps(modelId: string): Promise<DepStatus[]> {
   const response = await adminFetch<RawDepStatus[] | { deps?: RawDepStatus[] }>(
     `/api/admin/models/${encodeURIComponent(modelId)}/deps`,
@@ -312,8 +277,13 @@ export async function fetchModelDeps(modelId: string): Promise<DepStatus[]> {
       : [];
   return items.map(normalizeDepStatus);
 }
-export const createModel = (data: Record<string, unknown>) =>
-  adminFetch<unknown>("/api/admin/models", { method: "POST", body: JSON.stringify(data) });
+export const uploadManifest = (yaml: string): Promise<RawAdminModelRecord> =>
+  adminFetch<RawAdminModelRecord>("/api/admin/models/manifest", {
+    method: "POST",
+    body: JSON.stringify({ format: "yaml", content: yaml }),
+  });
+export const getProviderManifest = (providerType: string): Promise<unknown> =>
+  adminFetch<unknown>(`/api/admin/providers/${encodeURIComponent(providerType)}/manifest`);
 export const updateModel = (id: string, data: Record<string, unknown>) =>
   adminFetch<unknown>(`/api/admin/models/${encodeURIComponent(id)}`, {
     method: "PATCH",

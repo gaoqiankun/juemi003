@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
 import {
-  createModel,
   deleteModel,
   fetchModels,
   loadModel,
@@ -36,8 +35,6 @@ export interface AdminPendingItem {
   id: string;
   displayName: string;
   modelPath: string;
-  weightSource: AdminModelWeightSource;
-  providerType: AdminModelProviderType;
   isDefault: boolean;
   downloadStatus: DepDownloadStatus;
   downloadProgress: number;
@@ -110,8 +107,6 @@ function splitModels(payload: RawAdminModelRecord[] | undefined): {
         id,
         displayName,
         modelPath: String(item.model_path || "").trim(),
-        weightSource: normalizeWeightSource(item.weight_source),
-        providerType: normalizeProviderType(String(item.provider_type || item.providerType || "").trim()),
         isDefault: Boolean(item.is_default),
         downloadStatus,
         downloadProgress: Number(item.download_progress ?? 0),
@@ -222,11 +217,6 @@ export function useModelsData() {
     }
   }, [loadModels]);
 
-  const addModel = useCallback(async (data: Record<string, unknown>) => {
-    await createModel(data);
-    await loadModels(true);
-  }, [loadModels]);
-
   const cancelDownload = useCallback(async (modelId: string) => {
     await deleteModel(modelId);
     await loadModels(true);
@@ -234,15 +224,6 @@ export function useModelsData() {
 
   const removeModel = useCallback(async (modelId: string) => {
     await deleteModel(modelId);
-    await loadModels(true);
-  }, [loadModels]);
-
-  const retryDownload = useCallback(async (
-    modelId: string,
-    data: Record<string, unknown>,
-  ) => {
-    await deleteModel(modelId);
-    await createModel(data);
     await loadModels(true);
   }, [loadModels]);
 
@@ -257,9 +238,7 @@ export function useModelsData() {
     setModelDefault,
     requestModelLoad,
     requestModelUnload,
-    addModel,
     cancelDownload,
     removeModel,
-    retryDownload,
   };
 }

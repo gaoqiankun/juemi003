@@ -1,9 +1,9 @@
 import { useCallback, useRef, useState } from "react";
-import { Plus, X, RotateCcw, Trash2 } from "lucide-react";
+import { Upload, X, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
-import { AddModelDialog } from "@/components/add-model-dialog";
+import { ManifestUploadDialog } from "@/components/admin/manifest-upload-dialog";
 import { FirstRunWizard } from "@/components/first-run-wizard";
 import { Progress } from "@/components/ui/progress";
 import {
@@ -142,12 +142,10 @@ function DownloadStageRow({
 function PendingRow({
   item,
   onCancel,
-  onRetry,
   onRemove,
 }: {
   item: AdminPendingItem;
   onCancel: (id: string) => void;
-  onRetry: (item: AdminPendingItem) => void;
   onRemove: (id: string) => void;
 }) {
   const { t } = useTranslation();
@@ -185,26 +183,15 @@ function PendingRow({
               {t("models.pending.cancel")}
             </Button>
           ) : (
-            <>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => onRetry(item)}
-                title={t("models.pending.retry")}
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="danger"
-                onClick={() => onRemove(item.id)}
-                title={t("models.pending.remove")}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </Button>
-            </>
+            <Button
+              type="button"
+              size="sm"
+              variant="danger"
+              onClick={() => onRemove(item.id)}
+              title={t("models.pending.remove")}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
           )}
         </div>
       </div>
@@ -294,12 +281,11 @@ export function ModelsPage() {
     setModelDefault,
     requestModelLoad,
     requestModelUnload,
-    addModel,
     cancelDownload,
     removeModel,
-    retryDownload,
+    refresh,
   } = useModelsData();
-  const [addDialogOpen, setAddDialogOpen] = useState(false);
+  const [manifestDialogOpen, setManifestDialogOpen] = useState(false);
   const [deleteTargetId, setDeleteTargetId] = useState("");
   const [detailModel, setDetailModel] = useState<AdminModelItem | null>(null);
   const [detailDeps, setDetailDeps] = useState<DepStatus[]>([]);
@@ -331,9 +317,9 @@ export function ModelsPage() {
     runModelAction(() => requestModelUnload(model.id));
   }, [requestModelUnload, runModelAction]);
 
-  const handleAddModel = useCallback(async (data: Record<string, unknown>) => {
-    await addModel(data);
-  }, [addModel]);
+  const handleManifestCreated = useCallback(async () => {
+    await refresh(true);
+  }, [refresh]);
 
   const handleCancel = useCallback((id: string) => {
     runModelAction(() => cancelDownload(id));
@@ -342,18 +328,6 @@ export function ModelsPage() {
   const handleRemove = useCallback((id: string) => {
     runModelAction(() => removeModel(id));
   }, [runModelAction, removeModel]);
-
-  const handleRetry = useCallback((item: AdminPendingItem) => {
-    runModelAction(() =>
-      retryDownload(item.id, {
-        id: item.id,
-        displayName: item.displayName,
-        modelPath: item.modelPath,
-        weightSource: item.weightSource,
-        providerType: item.providerType,
-      }),
-    );
-  }, [runModelAction, retryDownload]);
 
   const handleDeleteRequest = useCallback((id: string) => {
     setDeleteTargetId(id);
@@ -377,18 +351,6 @@ export function ModelsPage() {
       }
     }
   }, [deleteTargetId, removeModel, t]);
-
-  const handleStartDownload = useCallback((item: AdminPendingItem) => {
-    runModelAction(() =>
-      retryDownload(item.id, {
-        id: item.id,
-        displayName: item.displayName,
-        modelPath: item.modelPath,
-        weightSource: item.weightSource,
-        providerType: item.providerType,
-      }),
-    );
-  }, [runModelAction, retryDownload]);
 
   const handleOpenDetails = useCallback((model: AdminModelItem) => {
     const requestId = detailDepsRequestIdRef.current + 1;
@@ -443,17 +405,19 @@ export function ModelsPage() {
   return (
     <div className="grid gap-4">
       <Card className="grid gap-3 p-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-semibold tracking-[-0.03em] text-text-primary">{t("models.list.title")}</h2>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => setAddDialogOpen(true)}
-          >
-            <Plus className="mr-1 h-3.5 w-3.5" />
-            {t("models.list.addModel")}
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setManifestDialogOpen(true)}
+            >
+              <Upload className="mr-1 h-3.5 w-3.5" />
+              {t("models.list.uploadManifest")}
+            </Button>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -478,7 +442,6 @@ export function ModelsPage() {
                   <td colSpan={4}>
                     <FirstRunWizard
                       defaultPendingItem={defaultPendingItem}
-                      onStartDownload={handleStartDownload}
                     />
                   </td>
                 </tr>
@@ -584,7 +547,6 @@ export function ModelsPage() {
                 key={item.id}
                 item={item}
                 onCancel={handleCancel}
-                onRetry={handleRetry}
                 onRemove={handleRemove}
               />
             ))}
@@ -678,7 +640,7 @@ export function ModelsPage() {
           </DialogHeader>
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" size="sm" variant="outline" onClick={handleDeleteCancel}>
-              {t("models.addModel.cancel")}
+              {t("models.list.deleteConfirmCancel")}
             </Button>
             <Button type="button" size="sm" variant="danger" onClick={handleDeleteConfirm}>
               {t("models.list.deleteConfirmOk")}
@@ -687,10 +649,10 @@ export function ModelsPage() {
         </DialogContent>
       </Dialog>
 
-      <AddModelDialog
-        open={addDialogOpen}
-        onOpenChange={setAddDialogOpen}
-        onSubmit={handleAddModel}
+      <ManifestUploadDialog
+        open={manifestDialogOpen}
+        onOpenChange={setManifestDialogOpen}
+        onCreated={handleManifestCreated}
       />
     </div>
   );

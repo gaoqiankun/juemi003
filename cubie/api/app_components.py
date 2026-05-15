@@ -114,7 +114,6 @@ def build_app_components(
         model_name: str,
         *,
         device_id: str,
-        measurement_callback=None,
     ):
         normalized_model_name = str(model_name).strip().lower()
         normalized_device_id = str(device_id).strip()
@@ -138,14 +137,12 @@ def build_app_components(
                 normalized_model_name,
                 device_ids=(normalized_device_id,),
                 disabled_devices=disabled_devices,
-                measurement_callback=measurement_callback,
             )
         except TypeError as exc:
             message = str(exc)
             if (
                 "unexpected keyword argument 'device_ids'" not in message
                 and "unexpected keyword argument 'disabled_devices'" not in message
-                and "unexpected keyword argument 'measurement_callback'" not in message
             ):
                 raise
             runtime = await runtime_builder(model_store, config, normalized_model_name)

@@ -26,10 +26,7 @@ class FakeProcess:
         return self.alive
 
 
-def _build_worker(
-    *,
-    measurement_callback=None,
-) -> ProcessGPUWorker:
+def _build_worker() -> ProcessGPUWorker:
     return ProcessGPUWorker(
         worker_id="gpu-worker-test",
         device_id="0",
@@ -38,7 +35,6 @@ def _build_worker(
             provider_name="trellis2",
             model_path="microsoft/TRELLIS.2-4B",
         ),
-        measurement_callback=measurement_callback,
     )
 
 
@@ -129,14 +125,9 @@ def test_worker_process_main_reports_inference_peak_mb(
     assert process_thread.is_alive() is False
 
 
-def test_process_gpu_worker_pump_responses_forwards_measurement_callback() -> None:
+def test_process_gpu_worker_pump_responses_stores_latest_inference_peak() -> None:
     async def scenario() -> None:
-        callback_calls: list[tuple[str, str, int]] = []
-        worker = _build_worker(
-            measurement_callback=lambda model_name, device_id, measured_mb: callback_calls.append(
-                (model_name, device_id, measured_mb)
-            )
-        )
+        worker = _build_worker()
         worker._process = FakeProcess()
         worker._response_queue = queue.Queue()
         startup_future = asyncio.get_running_loop().create_future()
@@ -175,7 +166,8 @@ def test_process_gpu_worker_pump_responses_forwards_measurement_callback() -> No
 
         assert request_with_peak.result() == ["with-peak"]
         assert request_without_peak.result() == ["without-peak"]
-        assert callback_calls == [("trellis2", "0", 2048)]
+        assert worker.consume_latest_inference_peak_mb() == 2048
+        assert worker.consume_latest_inference_peak_mb() is None
 
     asyncio.run(scenario())
 

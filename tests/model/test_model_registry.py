@@ -8,7 +8,6 @@ from typing import cast
 
 import pytest
 
-from cubie.api.server import persist_vram_estimate_measurement, update_vram_estimate
 from cubie.model import (
     BaseModelProvider,
     GenerationResult,
@@ -17,6 +16,7 @@ from cubie.model import (
     ModelRuntime,
 )
 from cubie.model.gpu import GPUSlotScheduler, GPUWorkerHandle
+from cubie.model.manifest import legacy_model_row_to_manifest_json
 from cubie.vram import VRAMAllocator
 
 
@@ -79,6 +79,24 @@ def _build_runtime(model_name: str, worker: FakeGPUWorker) -> ModelRuntime:
         scheduler=GPUSlotScheduler([cast(GPUWorkerHandle, worker)]),
         assigned_device_id=worker.device_id,
     )
+
+
+def _model_row(model_id: str, weight_mb: int, inference_mb: int) -> dict[str, object]:
+    return {
+        "id": model_id,
+        "manifest_json": legacy_model_row_to_manifest_json(
+            {
+                "id": model_id,
+                "provider_type": "trellis2",
+                "display_name": model_id,
+                "model_path": "owner/repo",
+                "weight_source": "huggingface",
+                "min_vram_mb": weight_mb + inference_mb,
+                "weight_vram_mb": weight_mb,
+                "inference_vram_mb": inference_mb,
+            }
+        ),
+    }
 
 
 async def wait_until(predicate, *, timeout_seconds: float = 1.0) -> None:
@@ -297,59 +315,10 @@ def test_model_registry_normalize_name_keeps_empty_string() -> None:
     assert ModelRegistry.normalize_name("") == ""
 
 
-def test_update_vram_estimate_weight_uses_measured_value() -> None:
-    first_measurement = update_vram_estimate(
-        "trellis2",
-        "weight_vram_mb",
-        12_000,
-        stored_mb=None,
+def test_model_registry_does_not_expose_weight_measurement_listener() -> None:
+    registry = ModelRegistry(
+        lambda model_name: _build_runtime(model_name, FakeGPUWorker("0"))
     )
-    assert first_measurement.should_update is True
-    assert first_measurement.new_mb == 12_000
+    listener_name = "add_" + "weight_measured_listener"
 
-    changed_measurement = update_vram_estimate(
-        "trellis2",
-        "weight_vram_mb",
-        10_900,
-        stored_mb=10_000,
-    )
-    assert changed_measurement.should_update is True
-    assert changed_measurement.new_mb == 10_900
-
-
-def test_persist_vram_estimate_measurement_weight_uses_measured_value() -> None:
-    class FakeModelStore:
-        def __init__(self) -> None:
-            self.model = {
-                "id": "trellis2",
-                "weight_vram_mb": 10_000,
-                "inference_vram_mb": 5_000,
-            }
-            self.updates: list[tuple[str, dict[str, object]]] = []
-
-        async def get_model(self, model_id: str) -> dict[str, object] | None:
-            if model_id == "trellis2":
-                return dict(self.model)
-            return None
-
-        async def update_model(self, model_id: str, **updates: object) -> dict[str, object]:
-            self.updates.append((model_id, dict(updates)))
-            self.model.update(updates)
-            return dict(self.model)
-
-    async def scenario() -> None:
-        store = FakeModelStore()
-
-        decision = await persist_vram_estimate_measurement(
-            store,  # type: ignore[arg-type]
-            model_id="trellis2",
-            field_name="weight_vram_mb",
-            measured_mb=12_600,
-            device_id="0",
-        )
-
-        assert decision is not None
-        assert decision.should_update is True
-        assert store.updates == [("trellis2", {"weight_vram_mb": 12_600})]
-
-    asyncio.run(scenario())
+    assert not hasattr(registry, listener_name)

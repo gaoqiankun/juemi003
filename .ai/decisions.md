@@ -5,6 +5,19 @@
 
 ---
 
+## 2026-05-08
+
+- **M6.1 — Admin manifest API 落地(plan: `2026-05-06-model-manifest.md` M6.1)**:
+  新增 `POST /api/admin/models/manifest`(YAML/JSON 双支持入参)+ `GET /api/admin/providers/{type}/manifest`。上传时全验证(schema / manifest_version strict / target traversal / extends 父存在 + 父无 extends / provider_type 注册 / components ⊇ provider declared)→ 通过则写 `model_definitions.manifest_json` + `download_status="downloading"` + 走 `WeightManager.download_from_manifest()` 后台下载。新通道 `download_from_manifest`(downloader.py +286)走 fetcher dispatcher,component 维度 fetch + dep_ref 走 dep_instances + extract: true 解归档。
+  跨模块行为变化:
+  - `WeightManager` 新公共方法:`download_from_manifest(manifest, model_id)` / `validate_manifest_sources(manifest)` / `get_provider_class(provider_type)`(G9 dispatch helper)
+  - `model_definitions` 行通过新通道创建时,既写老字段(`weight_source` / `model_path` 等 BC 列)也写 `manifest_json`,与 M5 builtin row backfill 行为一致
+  - `dep_ref` component 在 manifest 下载期间会创建/复用 `dep_instances` 行 + 写 `model_dep_requirements` 分配,与老 `download` 路径行为对齐(runtime dep 解析仍走 `resolve_dep_paths`)
+  - 顺修 race:`report_progress` sleep 后未检查 `stop_event` 可覆盖 `done` 状态(`update_download_done` 后再写一帧 progress 把状态打回 `downloading`,快速下载场景)— 加 sleep 后二次 `stop_event.is_set()` 检查,2 行
+  老接口 `POST /api/admin/models`(weightSource 单字段)/ `PATCH /api/admin/models/{id}` 完全不动,M7 删。新增 `tests/api/test_admin_models_manifest.py` 13 用例 + 真实 curl `extends: trellis2` E2E 验证通过(`download_status: done` + 3 个 dep 全 done)。
+  AC:`uv run python -m pytest tests -q` → 293 passed(基线 280 + 13 新);`uv run ruff check .` → All checks passed!
+  Friction:`persist_model_manifest_json` 用了 `model_store.require_db()` + `_lock` 私有属性(BC tax,M7 / store 重构时统一加 public method)。
+
 ## 2026-05-06
 
 - **已知未修 bug:request_inference 在 mid-load worker 存在时误报 VRAMInsufficient**:`_attempt_local_book_with_eviction` 的 wait loop 不区分"device 上没有 worker"与"device 上有 mid-load worker"。后者(weight_allocated=False 但 _weight_allocation 已写入)被 `idle_candidates_on` 过滤,wait loop 在 `_MIGRATION_WAIT_SECONDS` 内等不到 mid-load 完成 → raise。生产现象:并发提交两个大模型任务时,后到的 inference 请求会被误报"insufficient VRAM"(其实只要等前者加载完就能驱逐)。修法待定(预计 ~60 行 diff:Worker.is_loading property + inference wait loop 区分对待 + 状态组合测试)。

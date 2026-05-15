@@ -5,13 +5,15 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from cubie.model.manifest.types import ResolvedSource
+
 from .archive import (
     detect_archive_format,
     directory_has_entries,
     extract_archive,
     snapshot_has_model_weights,
 )
-from .downloader import _ProgressTracker, snapshot_download
+from .sources import resolved_source_from_legacy
 
 if TYPE_CHECKING:
     from . import ProviderDependency
@@ -113,27 +115,64 @@ class DependencyDownloaderMixin:
 
         normalized_source = normalize_weight_source_loose(weight_source)
         normalized_path = str(dep_model_path or "").strip()
+        source = self.resolved_dep_source(dep, normalized_source, normalized_path)
+        return await self.download_dep_source(dep, instance_id, source)
 
-        if normalized_source == "local":
-            return await self.download_dep_from_local(dep, normalized_path)
-        if normalized_source == "url":
-            return await self.download_dep_from_url(dep, instance_id, normalized_path)
-        repo_id = normalized_path or dep.hf_repo_id
-        return await self.download_dep_from_huggingface(dep, repo_id)
+    def resolved_dep_source(
+        self,
+        dep: ProviderDependency,
+        weight_source: str,
+        dep_model_path: str,
+    ) -> ResolvedSource:
+        if weight_source == "local" and not dep_model_path:
+            raise ValueError(f"dep {dep.dep_id} local source requires dep_model_path")
+        if weight_source == "url" and not dep_model_path:
+            raise ValueError(f"dep {dep.dep_id} url source requires dep_model_path")
+        return resolved_source_from_legacy(
+            weight_source,
+            dep_model_path,
+            default_hf_repo_id=dep.hf_repo_id,
+        )
+
+    async def download_dep_source(
+        self,
+        dep: ProviderDependency,
+        instance_id: str,
+        source: ResolvedSource,
+    ) -> str:
+        handlers = {
+            "local": self.download_dep_from_local_source,
+            "url": self.download_dep_from_url_source,
+            "hf_repo": self.download_dep_from_hf_repo_source,
+        }
+        handler = handlers.get(source.kind)
+        if handler is None:
+            raise ValueError(f"unsupported dependency source: {source.kind}")
+        return await handler(dep, instance_id, source)
 
     async def download_dep_from_local(self, dep: ProviderDependency, dep_model_path: str) -> str:
         if not dep_model_path:
             raise ValueError(f"dep {dep.dep_id} local source requires dep_model_path")
         return await self.resolve_local_path(dep_model_path)
 
-    async def download_dep_from_url(
+    async def download_dep_from_local_source(
         self,
         dep: ProviderDependency,
         instance_id: str,
-        source_url: str,
+        source: ResolvedSource,
+    ) -> str:
+        del instance_id
+        return await self.download_dep_from_local(dep, str(source.path or ""))
+
+    async def download_dep_from_url_source(
+        self,
+        dep: ProviderDependency,
+        instance_id: str,
+        source: ResolvedSource,
     ) -> str:
         from . import cache_key
 
+        source_url = str(source.url or "")
         if not source_url:
             raise ValueError(f"dep {dep.dep_id} url source requires dep_model_path")
         archive_format = detect_archive_format(source_url)
@@ -148,23 +187,38 @@ class DependencyDownloaderMixin:
             dir=str(cache_root),
         ) as tmp_dir:
             archive_path = Path(tmp_dir) / f"dep{archive_format}"
-            await self.stream_download(source_url, archive_path, _ProgressTracker())
+            await self.fetch_source(source, archive_path)
             await asyncio.to_thread(extract_archive, archive_path, target_dir)
         if not directory_has_entries(target_dir):
             raise ValueError("archive extracted successfully but target directory is empty")
         return str(target_dir.resolve())
 
-    async def download_dep_from_huggingface(self, dep: ProviderDependency, repo_id: str) -> str:
-        if snapshot_download is None:
-            raise RuntimeError("huggingface_hub is not available")
+    async def download_dep_from_hf_repo_source(
+        self,
+        dep: ProviderDependency,
+        instance_id: str,
+        source: ResolvedSource,
+    ) -> str:
+        del instance_id
+        repo_id = str(source.repo or "").strip()
+        if not repo_id:
+            raise ValueError(f"dep {dep.dep_id} hf source requires repo")
+        # Dep HF bypasses fetcher dispatch to preserve legacy byte-for-byte behavior:
+        # snapshot_download(local_dir=None) returns the HuggingFace cache snapshot path.
+        resolved_path = await asyncio.to_thread(
+            _snapshot_download,
+            repo_id=repo_id,
+            local_dir=None,
+        )
+        snapshot_path = Path(resolved_path)
+        if not directory_has_entries(snapshot_path):
+            raise ValueError(f"downloaded dependency repository is empty: {source.repo}")
+        if not snapshot_has_model_weights(snapshot_path):
+            raise ValueError(f"downloaded dependency has no model weights: {source.repo}")
+        return str(snapshot_path.resolve())
 
-        def run_download() -> str:
-            return snapshot_download(repo_id=repo_id, local_dir=None)
 
-        resolved_path = await asyncio.to_thread(run_download)
-        resolved_candidate = Path(str(resolved_path)).expanduser()
-        if not directory_has_entries(resolved_candidate):
-            raise ValueError(f"downloaded dependency repository is empty: {repo_id}")
-        if not snapshot_has_model_weights(resolved_candidate):
-            raise ValueError(f"downloaded dependency has no model weights: {repo_id}")
-        return str(resolved_candidate.resolve())
+def _snapshot_download(**kwargs: object) -> str:
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(**kwargs)

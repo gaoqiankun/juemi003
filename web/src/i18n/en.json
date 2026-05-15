@@ -206,7 +206,7 @@
     },
     "list": {
       "title": "Models",
-      "addModel": "Add Model",
+      "uploadManifest": "Upload manifest",
       "columns": {
         "name": "Model",
         "runtime": "Runtime",
@@ -230,13 +230,23 @@
       "delete": "Delete",
       "deleteConfirmTitle": "Delete model",
       "deleteConfirmDescription": "Delete \"{{name}}\"? This action cannot be undone.",
+      "deleteConfirmCancel": "Cancel",
       "deleteConfirmOk": "Delete",
       "deleteLastError": "Cannot delete the last ready model."
     },
+    "manifestUpload": {
+      "title": "Upload manifest",
+      "fieldLabel": "YAML manifest",
+      "placeholder": "manifest_version: 1\nid: trellis2-finetune\nprovider_type: trellis2\ndisplay_name: TRELLIS2 fine-tune\nextends: trellis2\ncomponents:\n  - id: main_weights\n    source:\n      kind: hf_repo\n      repo: owner/repo\n    target: weights/",
+      "submit": "Upload manifest",
+      "cancel": "Cancel",
+      "errorTitle": "Manifest upload failed",
+      "errorFallback": "Manifest upload failed.",
+      "success": "Manifest uploaded."
+    },
     "firstRun": {
       "title": "No models available",
-      "description": "Download the default model to start generating 3D assets.",
-      "startDownload": "Start Download",
+      "description": "Upload a manifest to add a model and start generating 3D assets.",
       "downloading": "Downloading..."
     },
     "runtime": {
@@ -246,86 +256,11 @@
       "error": "Error",
       "unknown": "Unknown"
     },
-    "addModel": {
-      "title": "Add Model",
-      "fields": {
-        "displayName": "Model Name",
-        "id": "ID",
-        "provider": "Model Type",
-        "minVram": "Min VRAM (MB)",
-        "weightSource": "Weight Source"
-      },
-      "sources": {
-        "huggingface": "HuggingFace",
-        "local": "Local Path",
-        "url": "Download Link"
-      },
-      "placeholders": {
-        "huggingface": "owner/repo",
-        "local": "/data/models/my-model",
-        "url": "https://example.com/model.tar.gz"
-      },
-      "deps": {
-        "sectionTitle": "Dependency Models",
-        "loading": "Loading dependency list...",
-        "newInstance": "+ New instance",
-        "namePlaceholder": "Instance name",
-        "nameLabel": "Name",
-        "sourceLabel": "Source"
-      },
-      "submit": "Add Model",
-      "submitting": "Adding...",
-      "cancel": "Cancel",
-      "back": "Back",
-      "next": "Next",
-      "startDownload": "Start Download",
-      "steps": {
-        "chooseProvider": "Choose Model Type",
-        "configWeights": "Configure Main Weights",
-        "configureDeps": "Configure Dependencies",
-        "confirm": "Confirm Download"
-      },
-      "providerCard": {
-        "vram": "{{vram}} VRAM",
-        "desc": {
-          "trellis2": "High-quality 3D generation via structured latent space",
-          "hunyuan3d": "Tencent multi-view 3D generation with high-fidelity textures",
-          "step1x3d": "StepFun lightweight and efficient 3D generation"
-        }
-      },
-      "step2": {
-        "autoDownloadNote": "Main model weights will start downloading automatically after adding"
-      },
-      "step3": {
-        "autoDownloadNote": "Dependency weights will be downloaded together with the main model",
-        "reusingExisting": "Reusing existing instance",
-        "noDownloadNeeded": "All dependencies are reused — no new downloads needed"
-      },
-      "step4": {
-        "title": "The following will be downloaded",
-        "mainModel": "Main model",
-        "dep": "Dependency",
-        "reusingExisting": "Reusing existing: {{name}}"
-      },
-      "errors": {
-        "displayNameRequired": "Model name is required.",
-        "idRequired": "Unable to generate a model ID from the model name. Use letters or numbers.",
-        "hfInvalid": "HuggingFace repo must be in format owner/repo.",
-        "localRequired": "Local path is required.",
-        "urlInvalid": "URL must start with http:// or https://.",
-        "depNameRequired": "Please enter an instance name for dependency {{depType}}.",
-        "depHfInvalid": "Dependency {{depType}} HuggingFace repo must be in owner/repo format.",
-        "depLocalRequired": "Please enter a local path for dependency {{depType}}.",
-        "depUrlInvalid": "Dependency {{depType}} URL must start with http:// or https://.",
-        "depDuplicate": "Dependency {{depType}} already has an instance \"{{name}}\" with the same source. Select that instance instead."
-      }
-    },
     "pending": {
       "title": "Downloading",
       "downloadingWithName": "Downloading - {{name}}",
       "failedWithName": "Download failed - {{name}}",
       "cancel": "Cancel",
-      "retry": "Retry",
       "remove": "Remove",
       "stage": {
         "mainModel": "Main model",

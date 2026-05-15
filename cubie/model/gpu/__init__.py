@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing as mp
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
 
 from cubie.model import BaseModelProvider, GenerationResult
+from cubie.model.manifest import ResolvedManifest
 from cubie.model.providers.trellis2.provider import MockTrellis2Provider
 
 from .lifecycle import (
@@ -32,15 +33,12 @@ from .worker_main import (
     worker_process_main,
 )
 
-MeasurementCallback = Callable[[str, str, int], None]
-
 __all__ = (
     "AsyncGPUWorker",
     "FlowMatchingScheduler",
     "GPUSlot",
     "GPUSlotScheduler",
     "GPUWorkerHandle",
-    "MeasurementCallback",
     "PendingRequest",
     "ProcessGPUWorker",
     "ProgressCallback",
@@ -82,6 +80,8 @@ class GPUWorkerHandle(Protocol):
         progress_cb: ProgressCallback | None = None,
     ) -> list[GenerationResult]: ...
 
+    def consume_latest_inference_peak_mb(self) -> int | None: ...
+
 
 class AsyncGPUWorker:
     def __init__(
@@ -117,6 +117,9 @@ class AsyncGPUWorker:
             progress_cb=progress_cb,
         )
 
+    def consume_latest_inference_peak_mb(self) -> int | None:
+        return None
+
 
 class ProcessGPUWorker(ProcessGPUWorkerLifecycleMixin):
     def __init__(
@@ -126,7 +129,6 @@ class ProcessGPUWorker(ProcessGPUWorkerLifecycleMixin):
         device_id: str,
         model_name: str | None = None,
         process_config: WorkerProcessConfig,
-        measurement_callback: MeasurementCallback | None = None,
     ) -> None:
         self.worker_id = worker_id
         self.device_id = device_id
@@ -135,7 +137,6 @@ class ProcessGPUWorker(ProcessGPUWorkerLifecycleMixin):
             normalized_model_name = str(process_config.provider_name).strip().lower()
         self._model_name = normalized_model_name
         self._process_config = process_config
-        self._measurement_callback = measurement_callback
         self._ctx = mp.get_context("spawn")
         self._request_queue: mp.Queue[dict[str, Any]] = self._ctx.Queue()
         self._response_queue: mp.Queue[dict[str, Any]] = self._ctx.Queue()
@@ -143,6 +144,7 @@ class ProcessGPUWorker(ProcessGPUWorkerLifecycleMixin):
         self._response_task: asyncio.Task[None] | None = None
         self._startup_future: asyncio.Future[None] | None = None
         self._startup_weight_mb: int | None = None
+        self._last_inference_peak_mb: int | None = None
         self._pending: dict[str, PendingRequest] = {}
 
     @property
@@ -157,9 +159,9 @@ def build_gpu_workers(
     provider_name: str,
     model_path: str,
     device_ids: tuple[str, ...],
+    manifest: ResolvedManifest | None = None,
     dep_paths: dict[str, str] | None = None,
     model_name: str | None = None,
-    measurement_callback: MeasurementCallback | None = None,
 ) -> list[GPUWorkerHandle]:
     normalized_mode = provider_mode.strip().lower()
     if normalized_mode == "mock" or isinstance(provider, MockTrellis2Provider):
@@ -176,6 +178,7 @@ def build_gpu_workers(
         provider_name=provider_name.strip().lower(),
         model_path=model_path,
         dep_paths=dict(dep_paths or {}),
+        manifest=manifest,
     )
     return [
         ProcessGPUWorker(
@@ -183,7 +186,6 @@ def build_gpu_workers(
             device_id=device_id,
             model_name=(model_name or provider_name),
             process_config=process_config,
-            measurement_callback=measurement_callback,
         )
         for device_id in device_ids
     ]

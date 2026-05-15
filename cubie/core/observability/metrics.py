@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from prometheus_client import (
     CollectorRegistry,
     Counter,
@@ -9,6 +11,7 @@ from prometheus_client import (
 )
 
 REGISTRY = CollectorRegistry(auto_describe=True)
+_logger = logging.getLogger(__name__)
 
 _READY = Gauge(
     "ready",
@@ -77,6 +80,18 @@ _VRAM_EVICT_TOTAL = Counter(
     "vram_evict_total",
     "VRAM eviction attempts by device and result.",
     labelnames=("device", "result"),
+    registry=REGISTRY,
+)
+_VRAM_DRIFT_TOTAL = Counter(
+    "cubie_vram_drift_detected_total",
+    "Total VRAM observations that exceeded the manifest declaration.",
+    labelnames=("model", "kind"),
+    registry=REGISTRY,
+)
+_VRAM_OBSERVED_MB = Gauge(
+    "cubie_vram_observed_mb",
+    "Latest observed VRAM peak in MB by model and measurement kind.",
+    labelnames=("model", "kind"),
     registry=REGISTRY,
 )
 
@@ -160,6 +175,44 @@ def increment_vram_evict(*, device: str, result: str) -> None:
         device=str(device),
         result=str(result),
     ).inc()
+
+
+def record_vram_observation(
+    model: str,
+    kind: str,
+    peak_mb: int,
+    manifest_mb: int | None,
+) -> None:
+    normalized_model = str(model).strip().lower() or "unknown"
+    normalized_kind = str(kind).strip().lower() or "unknown"
+    try:
+        observed_mb = max(int(peak_mb), 0)
+    except (TypeError, ValueError):
+        return
+
+    _VRAM_OBSERVED_MB.labels(
+        model=normalized_model,
+        kind=normalized_kind,
+    ).set(observed_mb)
+
+    try:
+        declared_mb = max(int(manifest_mb), 0)
+    except (TypeError, ValueError):
+        return
+    if observed_mb <= declared_mb:
+        return
+
+    _VRAM_DRIFT_TOTAL.labels(
+        model=normalized_model,
+        kind=normalized_kind,
+    ).inc()
+    _logger.warning(
+        "vram.drift_detected model=%s kind=%s observed=%s declared=%s",
+        normalized_model,
+        normalized_kind,
+        observed_mb,
+        declared_mb,
+    )
 
 
 def render_metrics(*, ready: bool) -> str:

@@ -9,6 +9,7 @@ from cubie.model.errors import (
     ModelProviderConfigurationError,
     ModelProviderExecutionError,
 )
+from cubie.model.manifest.types import ResolvedManifest
 
 
 @dataclass(slots=True)
@@ -38,10 +39,14 @@ class BaseModelProvider(ABC):
 
     @classmethod
     @abstractmethod
-    def from_pretrained(
+    def declared_components(cls) -> frozenset[str]:
+        raise NotImplementedError
+
+    @classmethod
+    @abstractmethod
+    def from_manifest(
         cls,
-        model_path: str,
-        dep_paths: dict[str, str],
+        manifest: ResolvedManifest,
     ) -> "BaseModelProvider":
         raise NotImplementedError
 

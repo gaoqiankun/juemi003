@@ -5,55 +5,45 @@ import tempfile
 import threading
 from pathlib import Path
 
-import httpx
-
-try:
-    from huggingface_hub import snapshot_download
-except Exception:
-    snapshot_download = None
+from cubie.model.fetcher.base import link_path
+from cubie.model.manifest.types import (
+    ResolvedComponent,
+    ResolvedManifest,
+)
 
 from .archive import (
     detect_archive_format,
     directory_has_entries,
     extract_archive,
-    snapshot_has_model_weights,
 )
+
+_MAIN_COMPONENT_ID = "main_weights"
 
 
 class DownloaderMixin:
-    async def download(
+    def validate_manifest_sources(self, manifest: ResolvedManifest) -> None:
+        for component in manifest.components:
+            if component.source.kind == "dep_ref":
+                continue
+            self._fetcher_dispatcher.dispatch(component.source)
+
+    async def download_from_manifest(
         self,
+        manifest: ResolvedManifest,
         model_id: str,
-        provider_type: str,
-        weight_source: str,
-        model_path: str,
-        dep_assignments: dict[str, dict] | None = None,
     ) -> str:
-        from . import cache_key, normalize_weight_source
-
-        normalized_source = normalize_weight_source(weight_source)
-        normalized_model_path = str(model_path).strip()
-        normalized_provider_type = str(provider_type or "").strip().lower()
-        if not normalized_model_path:
-            raise ValueError("model_path is required")
-
+        tracker = _ProgressTracker()
+        await self._model_store.update_download_progress(model_id, 0, 0)
+        stop_event = asyncio.Event()
+        progress_task = asyncio.create_task(
+            self.report_progress(model_id, tracker, stop_event),
+            name=f"manifest-progress-{model_id}",
+        )
         try:
-            if normalized_source == "local":
-                resolved_path = await self.resolve_local_path(normalized_model_path)
-            else:
-                target_dir = self._cache_dir / cache_key(model_id)
-                if target_dir.is_dir() and snapshot_has_model_weights(target_dir):
-                    resolved_path = str(target_dir.resolve())
-                else:
-                    resolved_path = await self.download_main(
-                        model_id=model_id,
-                        weight_source=normalized_source,
-                        model_path=normalized_model_path,
-                    )
-            await self.download_model_dependencies(
+            resolved_path = await self.download_manifest_components(
+                manifest,
                 model_id,
-                normalized_provider_type,
-                dep_assignments=dep_assignments,
+                tracker,
             )
             await self._model_store.update_download_done(model_id, resolved_path)
             return resolved_path
@@ -63,109 +53,235 @@ class DownloaderMixin:
         except Exception as exc:
             await self._model_store.update_download_error(model_id, str(exc))
             raise
-
-    async def download_main(
-        self,
-        *,
-        model_id: str,
-        weight_source: str,
-        model_path: str,
-    ) -> str:
-        tracker = _ProgressTracker()
-        await self._model_store.update_download_progress(model_id, 0, 0)
-        stop_event = asyncio.Event()
-        progress_task = asyncio.create_task(
-            self.report_progress(model_id, tracker, stop_event),
-            name=f"weight-progress-{model_id}",
-        )
-        try:
-            if weight_source == "huggingface":
-                return await self.download_from_huggingface(
-                    model_id=model_id,
-                    repo_id=model_path,
-                )
-            if weight_source == "url":
-                return await self.download_from_url_archive(
-                    model_id=model_id,
-                    source_url=model_path,
-                    tracker=tracker,
-                )
-            raise ValueError(f"unsupported weight source: {weight_source}")
         finally:
             stop_event.set()
             await asyncio.gather(progress_task, return_exceptions=True)
 
-    async def download_from_huggingface(
+    async def download_manifest_components(
         self,
-        *,
+        manifest: ResolvedManifest,
         model_id: str,
-        repo_id: str,
+        tracker: "_ProgressTracker",
     ) -> str:
-        if snapshot_download is None:
-            raise RuntimeError("huggingface_hub is not available")
         target_dir = self.prepare_target_dir(model_id)
+        component_paths: dict[str, str] = {}
+        for component in manifest.components:
+            try:
+                component_paths[component.id] = await self.download_manifest_component(
+                    manifest,
+                    model_id,
+                    component,
+                    target_dir,
+                    tracker,
+                )
+            except Exception:
+                if not component.optional:
+                    raise
+                self._logger.warning(
+                    "model.manifest_optional_component_failed",
+                    model_id=model_id,
+                    manifest_id=manifest.id,
+                    component_id=component.id,
+                )
 
-        await asyncio.to_thread(
-            lambda: snapshot_download(repo_id=repo_id, local_dir=str(target_dir))
-        )
-        if not directory_has_entries(target_dir):
-            raise ValueError(f"downloaded HuggingFace repository is empty: {repo_id}")
-        return str(target_dir)
+        main_path = component_paths.get(_MAIN_COMPONENT_ID)
+        if main_path is None:
+            raise ValueError("manifest is missing main_weights component")
+        if not path_has_payload(Path(main_path)):
+            raise ValueError("manifest main_weights download produced an empty target")
+        return main_path
 
-    async def download_from_url_archive(
+    async def download_manifest_component(
         self,
-        *,
+        manifest: ResolvedManifest,
         model_id: str,
-        source_url: str,
+        component: ResolvedComponent,
+        target_dir: Path,
+        tracker: "_ProgressTracker",
+    ) -> str:
+        component_target = target_dir / component.target
+        if component.source.kind == "dep_ref":
+            return await self.download_manifest_dep_ref(
+                manifest,
+                model_id,
+                component,
+                component_target,
+                tracker,
+            )
+        if component.extract:
+            return await self.download_manifest_extract_component(
+                model_id,
+                component,
+                component_target,
+                tracker,
+            )
+        result = await self.fetch_source(
+            component.source,
+            component_target,
+            on_progress=progress_callback_for_tracker(tracker),
+        )
+        return str(result.path.resolve(strict=False))
+
+    async def download_manifest_extract_component(
+        self,
+        model_id: str,
+        component: ResolvedComponent,
+        component_target: Path,
         tracker: "_ProgressTracker",
     ) -> str:
         from . import cache_key
 
-        archive_format = detect_archive_format(source_url)
-        if archive_format is None:
-            raise ValueError(
-                "url source only supports .zip and .tar.gz archives"
-            )
-        target_dir = self.prepare_target_dir(model_id)
-        self._cache_dir.mkdir(parents=True, exist_ok=True)
-
         with tempfile.TemporaryDirectory(
-            prefix=f"{cache_key(model_id)}-",
+            prefix=f"{cache_key(model_id)}-{cache_key(component.id)}-",
             dir=str(self._cache_dir),
         ) as tmp_dir:
-            archive_name = f"weights{archive_format}"
-            archive_path = Path(tmp_dir) / archive_name
-            await self.stream_download(source_url, archive_path, tracker)
+            result = await self.fetch_source(
+                component.source,
+                Path(tmp_dir) / "component",
+                on_progress=progress_callback_for_tracker(tracker),
+            )
             await asyncio.to_thread(
                 extract_archive,
-                archive_path,
-                target_dir,
+                result.path,
+                component_target,
             )
+        if not directory_has_entries(component_target):
+            raise ValueError(
+                f"manifest component {component.id} extracted an empty target",
+            )
+        return str(component_target.resolve(strict=False))
 
-        if not directory_has_entries(target_dir):
-            raise ValueError("archive extracted successfully but target directory is empty")
-        return str(target_dir)
-
-    async def stream_download(
+    async def download_manifest_dep_ref(
         self,
-        source_url: str,
-        destination_path: Path,
+        manifest: ResolvedManifest,
+        model_id: str,
+        component: ResolvedComponent,
+        component_target: Path,
         tracker: "_ProgressTracker",
-    ) -> None:
-        timeout = httpx.Timeout(connect=30.0, read=60.0, write=60.0, pool=30.0)
-        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
-            async with client.stream("GET", source_url) as response:
-                response.raise_for_status()
-                tracker.set_total(parse_content_length(response.headers.get("content-length")))
-                destination_path.parent.mkdir(parents=True, exist_ok=True)
-                with destination_path.open("wb") as destination_file:
-                    async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
-                        if not chunk:
-                            continue
-                        destination_file.write(chunk)
-                        tracker.add_completed(len(chunk))
-        if destination_path.stat().st_size <= 0:
-            raise ValueError("downloaded archive is empty")
+    ) -> str:
+        dep_id = str(component.source.dep_id or "").strip()
+        if not dep_id:
+            raise ValueError(f"manifest component {component.id} dep_ref requires dep_id")
+        dep, dep_row = await self.ensure_manifest_dep_instance(
+            manifest.provider_type,
+            dep_id,
+        )
+        instance_id = str(dep_row["id"])
+        if self._model_dep_requirements_store is not None:
+            await self._model_dep_requirements_store.assign(
+                model_id,
+                dep_id,
+                instance_id,
+            )
+        resolved_path = await self.download_manifest_dep_instance(
+            dep,
+            dep_row,
+            tracker,
+        )
+        link_path(Path(resolved_path), component_target)
+        return str(component_target.resolve(strict=False))
+
+    async def ensure_manifest_dep_instance(
+        self,
+        provider_type: str,
+        dep_id: str,
+    ):
+        from . import ProviderDependency, get_provider_deps
+
+        if self._dep_store is None:
+            raise ValueError("dep_ref components require a dependency store")
+
+        provider_dep = next(
+            (dep for dep in get_provider_deps(provider_type) if dep.dep_id == dep_id),
+            None,
+        )
+        dep_row = await self._dep_store.get(dep_id)
+        if dep_row is None:
+            dep_row = await self.find_existing_manifest_dep_instance(dep_id)
+        if dep_row is None:
+            if provider_dep is None:
+                raise ValueError(f"dep_ref not found: {dep_id}")
+            dep_row = await self._dep_store.create(
+                dep_id,
+                dep_id,
+                provider_dep.hf_repo_id,
+                dep_id,
+                weight_source="huggingface",
+                dep_model_path=None,
+            )
+        if provider_dep is None:
+            provider_dep = ProviderDependency(
+                dep_id=dep_id,
+                hf_repo_id=str(dep_row.get("hf_repo_id") or ""),
+                description=str(dep_row.get("display_name") or ""),
+            )
+        return provider_dep, dep_row
+
+    async def find_existing_manifest_dep_instance(self, dep_id: str) -> dict | None:
+        if self._dep_store is None:
+            return None
+        instances = await self._dep_store.list_by_dep_type(dep_id)
+        if not instances:
+            return None
+        done_instances = [
+            item for item in instances
+            if str(item.get("download_status") or "").lower() == "done"
+        ]
+        return (done_instances or instances)[0]
+
+    async def download_manifest_dep_instance(
+        self,
+        dep,
+        dep_row: dict,
+        tracker: "_ProgressTracker",
+    ) -> str:
+        if self._dep_store is None:
+            raise ValueError("dep_ref components require a dependency store")
+        instance_id = str(dep_row["id"])
+        dep_lock = self._dep_locks.setdefault(instance_id, asyncio.Lock())
+        async with dep_lock:
+            existing = await self._dep_store.get(instance_id)
+            existing_path = str((existing or {}).get("resolved_path") or "").strip()
+            existing_status = str((existing or {}).get("download_status") or "").lower()
+            if existing_status == "done" and path_has_payload(Path(existing_path)):
+                return str(Path(existing_path).expanduser().resolve(strict=False))
+
+            await self._dep_store.update_status(instance_id, "downloading")
+            try:
+                resolved_path = await self.download_manifest_dep_source(
+                    dep,
+                    instance_id,
+                    dep_row,
+                    tracker,
+                )
+            except Exception as exc:
+                await self._dep_store.update_error(instance_id, str(exc))
+                raise
+            await self._dep_store.update_done(instance_id, resolved_path)
+            return resolved_path
+
+    async def download_manifest_dep_source(
+        self,
+        dep,
+        instance_id: str,
+        dep_row: dict,
+        tracker: "_ProgressTracker",
+    ) -> str:
+        weight_source = str(dep_row.get("weight_source") or "huggingface")
+        dep_model_path = str(dep_row.get("dep_model_path") or "").strip()
+        source = self.resolved_dep_source(dep, weight_source, dep_model_path)
+        if source.kind == "url" and detect_archive_format(str(source.url or "")) is not None:
+            return await self.download_dep_from_url_source(dep, instance_id, source)
+
+        target = self.prepare_dep_target_dir(instance_id)
+        result = await self.fetch_source(
+            source,
+            target,
+            on_progress=progress_callback_for_tracker(tracker),
+        )
+        if not path_has_payload(result.path):
+            raise ValueError(f"downloaded dependency is empty: {dep.dep_id}")
+        return str(result.path.resolve(strict=False))
 
     async def report_progress(
         self,
@@ -178,6 +294,8 @@ class DownloaderMixin:
         last_completed = 0
         while not stop_event.is_set():
             await asyncio.sleep(self._PROGRESS_INTERVAL_SECONDS)
+            if stop_event.is_set():
+                break
             total_bytes, completed_bytes = tracker.snapshot()
             current_time = loop.time()
             elapsed = max(current_time - last_time, 1e-6)
@@ -257,9 +375,17 @@ class _ProgressTracker:
         self._completed_bytes = completed_sum
 
 
-def parse_content_length(value: str | None) -> int | None:
-    normalized = normalize_positive_int(value)
-    return normalized if normalized > 0 else None
+def progress_callback_for_tracker(tracker: _ProgressTracker):
+    last_completed = 0
+
+    def on_progress(completed: int, total: int | None) -> None:
+        nonlocal last_completed
+        tracker.set_total(total)
+        delta = max(0, int(completed) - last_completed)
+        tracker.add_completed(delta)
+        last_completed = max(last_completed, int(completed))
+
+    return on_progress
 
 
 def calculate_progress(total_bytes: int | None, completed_bytes: int) -> int:
@@ -275,3 +401,16 @@ def normalize_positive_int(value: object) -> int:
     except (TypeError, ValueError):
         return 0
     return max(0, normalized)
+
+
+def path_has_payload(path: Path) -> bool:
+    candidate = path.expanduser()
+    if not str(candidate):
+        return False
+    if candidate.is_file():
+        return candidate.stat().st_size > 0
+    if candidate.is_dir():
+        return directory_has_entries(candidate)
+    if candidate.is_symlink():
+        return candidate.exists()
+    return False

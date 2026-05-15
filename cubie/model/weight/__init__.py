@@ -7,9 +7,16 @@ from typing import Protocol
 
 import structlog
 
+from cubie.model.fetcher import ProgressCallback, create_default_dispatcher
+from cubie.model.manifest.types import ResolvedSource
+
 from .archive import prepare_dep_target_dir, prepare_target_dir
 from .deps import DependencyDownloaderMixin
 from .downloader import DownloaderMixin
+from .sources import (
+    normalize_legacy_weight_source,
+    normalize_legacy_weight_source_loose,
+)
 from .storage_scan import StorageScannerMixin
 
 __all__ = (
@@ -70,6 +77,9 @@ class _DepInstanceStoreProtocol(Protocol):
     async def get(self, instance_id: str) -> dict | None:
         ...
 
+    async def list_by_dep_type(self, dep_type: str) -> list[dict]:
+        ...
+
     async def update_status(self, instance_id: str, status: str) -> dict | None:
         ...
 
@@ -108,19 +118,11 @@ def cache_key(model_id: str) -> str:
 
 
 def normalize_weight_source(value: object) -> str:
-    normalized = str(value or "").strip().lower()
-    if normalized not in {"huggingface", "url", "local"}:
-        raise ValueError(
-            "weight_source must be one of: huggingface, url, local"
-        )
-    return normalized
+    return normalize_legacy_weight_source(value)
 
 
 def normalize_weight_source_loose(value: object) -> str:
-    normalized = str(value or "").strip().lower()
-    if not normalized:
-        return "huggingface"
-    return normalize_weight_source(normalized)
+    return normalize_legacy_weight_source_loose(value)
 
 
 def get_provider_class(provider_type: str):
@@ -172,6 +174,7 @@ def normalize_provider_dependency(item: object) -> ProviderDependency | None:
         description=str(raw_description or "").strip(),
     )
 
+
 class WeightManager(DownloaderMixin, DependencyDownloaderMixin, StorageScannerMixin):
     _PROGRESS_INTERVAL_SECONDS = 1.0
 
@@ -188,7 +191,18 @@ class WeightManager(DownloaderMixin, DependencyDownloaderMixin, StorageScannerMi
         self._logger = structlog.get_logger(__name__)
         self._dep_store = dep_store
         self._model_dep_requirements_store = model_dep_requirements_store
+        self._fetcher_dispatcher = create_default_dispatcher()
         self.init_dependency_locks()
+
+    async def fetch_source(
+        self,
+        source: ResolvedSource,
+        target: Path,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ):
+        fetcher = self._fetcher_dispatcher.dispatch(source)
+        return await fetcher.fetch(source, Path(target), on_progress=on_progress)
 
     async def resolve_local_path(self, model_path: str) -> str:
         candidate = Path(model_path).expanduser()

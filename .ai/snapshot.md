@@ -1,6 +1,6 @@
 # Project Snapshot
 
-Last updated: 2026-05-07
+Last updated: 2026-05-15
 
 ## Overview
 
@@ -8,182 +8,232 @@ Cubie — self-hostable open-source 3D generation service (image → GLB). FastA
 
 Core flow: `POST /v1/upload` → `POST /v1/tasks` → Worker claim → Stage pipeline (Preprocess → GPU → Export) → Artifact storage → SSE/Webhook notification.
 
-**v0.2 domain-driven refactor + stages A–U complete (May 3–6, 2026)**: Restructured monolithic packages into 8 domain-organized packages; eliminated circular dependencies; split 9 remaining monoliths (worker.py, registry.py, dep_store.py, api_key_store.py, pipeline.py, engine.py, allocator.py) into subpackages using Mixin pattern; reduced C901 violations 7→0; fixed pre-existing allocator-registry desynchronization bug. 
+**v0.2 complete (May 3–15, 2026)**: Restructured monolithic packages into 8 domain-organized packages (stages A–U, May 3–6); implemented Manifest schema + Fetcher abstraction with 6 implementations for multi-source model loading (M1–M7, May 8–9); eliminated all C901 violations and 180 legacy code paths (measurement callback, EMA backfill, from_pretrained BC). Manifest replaces implicit weight_source, providers declare components via YAML, cubie fetches from HF/URL/Git/Local/dep_ref sources. 
 
-Test baseline: 223 passed (221 baseline + 2 new allocator-registry sync tests). Production: Docker + uvicorn. Test env: https://gen3d.frps.zhifouai.com
+Test baseline: 300 passed (baseline 223 + 77 new from manifest work). Production: Docker + uvicorn. Test env: https://gen3d.frps.zhifouai.com
 
-## Package Organization (v0.2 Complete)
+## Manifest & Component System (M1–M7, May 8–15)
+
+### Manifest Schema & Parsing (M1, M2)
+
+`cubie/model/manifest/` (5 modules):
+- **schema.py** (Pydantic models): ManifestDocument, ManifestComponent, ManifestSource, DependencyManifest, InferenceHintsSchema; 5 error types (ManifestError, SchemaError, VersionError, InheritanceError, PathError)
+- **types.py** (frozen dataclasses, slots): ResolvedManifest, ResolvedComponent, ResolvedSource (SourceKind enum: hf_files, hf_repo, url, git, local, dep_ref); InferenceHints (vram_mb/weight_vram_mb/inference_vram_mb + min_vram_mb overrides)
+- **parser.py**: load_manifest (YAML/JSON, version strict, G4 target path traversal guard), parse_manifest, validate_manifest_targets, validate_target_path
+- **inheritance.py**: expand_manifest (single-layer extends, G10 write barrier rejects parent-with-extends, id-based whole-replace semantics, frozen immutability via dataclasses.replace)
+- **__init__.py** (facade): 15 exported types + functions
+
+Builtin provider manifests: `cubie/model/providers/{trellis2,hunyuan3d,step1x3d}/manifest.yaml` (YAML format, components + inference + dependencies metadata). Mock manifest: `trellis2/mock_manifest.yaml` (kind: local stubs).
+
+### Fetcher Abstraction & Multi-Source Loading (M2)
+
+`cubie/model/fetcher/` (7 modules + base protocol):
+- **base.py** (Fetcher Protocol): async fetch(source, target, on_progress), estimate_size(source); FetchResult(extracted_path, extracted_entries); 5 error types (FetchError, NetworkFetchError, ChecksumMismatchError, UnsupportedSourceError, DepRefMissingError). Helpers: path_has_entries, link_path, copy_path, sha256_file, validate_sha256
+- **hf.py** (HFFilesFetcher, HFRepoFetcher): wraps huggingface_hub; target already-exists skips hub call; sha256 optional but recommended
+- **url.py** (URLFetcher): httpx stream, atomic `.tmp` replace, sha256 failure cleanup
+- **git.py** (GitFetcher): `git clone --depth 1 [--branch revision]` to tmp → rename
+- **local.py** (LocalFetcher): symlink/copy dual mode, mock mode writes `.cubie-stub` for missing paths
+- **dep_ref.py** (DepRefFetcher): resolver dual sync/async support, dispatcher delegation, symlink post-fetch
+- **__init__.py** (dispatcher + factory): FetcherDispatcher (dispatch by source.kind), create_default_dispatcher(mock_mode, dep_resolver)
+
+### Provider Manifest Interface (M5)
+
+`cubie/model/base.py` new abstract methods:
+- `declared_components() -> frozenset[str]`: static declaration of component ids (drift guard)
+- `from_manifest(manifest: ResolvedManifest) -> Provider`: canonical load path (replaces from_pretrained BC)
+
+`cubie/model/providers/manifest.py` (provider-specific manifest utilities):
+- `load_builtin_provider_manifest(provider_type)`: load provider's manifest.yaml
+- `builtin_provider_manifest_json(provider_type)`: JSON serialization for seed/backfill
+- `provider_manifest_json_for_row(model_definition)`: fetch builtin or custom manifest JSON
+- `assert_declared_components_available(provider_type, manifest)`: drift detection (declared != actual components)
+- `require_component_local_path(manifest) -> str`: extract main component path
+- `dependency_local_paths(provider, manifest) -> dict[dep_id, path]`: provider deps → local_path map
+- `manifest_with_runtime_paths(manifest, main_path, dep_paths)`: overlay local_path on ResolvedComponent (option a pattern: same type, frozen via replace)
+
+All 6 builtin providers (Trellis2, MockTrellis2, Hunyuan3D, MockHunyuan3D, Step1X3D, MockStep1X3D) implement `declared_components()` + `from_manifest()`.
+
+### Model Definition ↔ Manifest Migration (M4)
+
+`cubie/model/store/migrations.py`:
+- **ensure_manifest_json_migration**: add manifest_json column + backfill (builtin row → provider manifest, custom row → legacy composite from weight_source + inference hints), drop weight_source / hf_repo_id (SQLite create+copy+drop+rename pattern)
+- **legacy_model_row_to_manifest(db_row)**: old row → ResolvedManifest (InferenceHints 1:1 transfer, min_vram_mb / vram_gb → split via 75/25 default if split columns missing)
+- **manifest_from_json / manifest_to_json**: bidirectional serialization
+
+`cubie/model/store/` changes:
+- `mutations.py`: create_model INSERT synthesizes manifest_json (builtin → provider manifest, custom → from-legacy); update_vram_hint now reads/writes manifest_json
+- `normalize.py`: row dict exposes manifest_json field
+- Fresh schema adds `manifest_json TEXT` column, seed insert uses provider manifest
+
+Model loading (`cubie/model/worker/vram_estimate.py`, `cubie/vram/helpers.py`): read InferenceHints from manifest_json via `resolve_manifest_inference()`
+
+### Weight Manager & Fetcher Dispatch (M3)
+
+`cubie/model/weight/`:
+- **sources.py** (deprecated, retained for dep_store): `normalize_legacy_weight_source()`, `resolved_source_from_legacy()` for backward-compatibility translation
+- **downloader.py**:
+  - Old if-elif `{huggingface, hf, url, local}` → `download_resolved_main(handler dict dispatch)`
+  - `download_from_manifest(manifest, model_id, stop_event)`: component loop, fetcher dispatch, dep_ref resolves to dep_instance paths, extract: true unpacks archives
+  - `validate_manifest_sources(manifest)`: fetcher dispatcher pre-check (D7: dep HF exempted, uses snapshot_download directly for byte-for-byte equivalence)
+  - Progress race fixed: `report_progress` sleep followed by stop_event re-check before updating state
+- **deps.py**: dep local/url walk fetcher dispatch; dep HF delegates directly to snapshot_download (dep_store namespace, unrelated to dropped model_definitions.weight_source column)
+- Deleted 4 BC facades: `download_from_huggingface()`, `download_from_url_archive()`, `download_dep_from_huggingface()`, `download_dep_from_url()`
+
+### Admin API & Manifest Upload (M6.1–M6.4)
+
+`cubie/api/routers/admin/models/manifest_upload.py` (318 lines):
+- `handle_get_provider_manifest(provider_type)`: GET /api/admin/providers/{type}/manifest → builtin manifest JSON; 404 if unknown
+- `handle_create_model_from_manifest(payload)`: POST /api/admin/models/manifest main entry; resolve_uploaded_manifest → validate_provider_contract → create_manifest_model_row → start_manifest_download
+- `parse_manifest_payload`: `{format: "yaml"|"json", content: str|dict|json_string}`
+- `load_parent_documents`: extends → DB lookup, manifest_json reverse-reconstruct (runtime local_path removed), reject parent-with-extends (G10)
+- `validate_provider_contract`: provider registration check (G9) + drift guard + fetcher pre-check
+- Error mapping: ManifestError / FetchError → 422 + friendly_model_error_message; unknown provider → 404
+
+`cubie/api/routers/admin/models/downloads.py`: `run_model_manifest_download()` background task wrapper
+
+Frontend (`web/src/components/admin/manifest-upload-dialog.tsx`, 137 lines):
+- Radix Dialog + `<textarea>` (font-mono, min-h-300px, resize-y) + submit/cancel buttons
+- States: content / submitting / error
+- Placeholder: full `extends: trellis2` fine-tune example (user onboarding)
+- Success: toast + reset + onCreated() callback (list refresh)
+- Error: 422 detail text in red block below textarea, onChange clears error
+
+`web/src/lib/admin-api.ts`:
+- `uploadManifest(yaml)`: POST /api/admin/models/manifest (`{format: "yaml", content: yaml}`)
+- `getProviderManifest(providerType)`: GET /api/admin/providers/{type}/manifest (M6.2 export, M6.4 placeholder for future Form mode)
+
+`web/src/pages/models-page.tsx`:
+- Removed: "Add model" button + addDialogOpen state + AddModelDialog mount + createModel API call (607 lines → 659)
+- Added: "Upload manifest" button (Upload icon) in list header, ManifestUploadDialog mount, handleManifestCreated() refresh callback
+- i18n: models.uploadManifest, models.manifestUpload.* added; models.addModel.* removed; leaf keys balanced 607=607
+
+### Factory Refactor & Helper Extraction (M7.4)
+
+`cubie/model/factory.py` (272 lines, structured):
+- **build_model_runtime** (43 logic lines, down from 95): resolve model def → load paths → build provider → resolve devices → build workers → return ModelRuntime
+- **_load_provider_paths_for_runtime**: provider_type / download_status / model_path validation, dep_instance/model_dep lifecycle, dep_paths resolution
+- **_build_provider_for_runtime**: resolve_runtime_manifest + asyncio.to_thread(build_provider) → manifest + provider
+- **_resolve_runtime_devices**: device_ids default fallback + scheduler disabled subset filter
+- **resolve_runtime_manifest**: model_definition.manifest_json (priority) → builtin provider manifest fallback, overlay runtime paths (main_path / dep_paths)
+
+All helpers use keyword-only or positional-only params (no ContextVar; D29 decision: explicit form params for testability).
+
+## Cleanup & Metric Additions (M7.1–M7.3)
+
+**Removed (M7.1–M7.2)**:
+- `measurement_callback` chain: weight load post-hooks removed from factory, GPU subprocess, model worker
+- EMA backfill: `on_inference_measured()`, `_INFERENCE_EMA_*` coefficients, `update_vram_hint` write-back removed; replaced with observability-only `apply_successful_inference_measurement(model_id, peak_mb)` → `record_vram_observation()`
+- `from_pretrained` BC: BaseModelProvider abstract method removed; all 6 builtin + mock providers deleted `from_pretrained` classmethod; internal `legacy_manifest_from_paths` utility deleted (64 lines)
+- `metadata_only(model_path)` simplified: `legacy_manifest_from_paths` 4-step chain reduced to blank guard + resolve_model_reference() + manifest-only fetch
+
+**Removed (M7.3)**:
+- Old UI: `web/src/components/add-model-dialog.tsx` (638 lines) deleted; `createModel` / `use-models-data` create/retry paths removed
+- DB columns: `model_definitions.weight_source` / `hf_repo_id` dropped via SQLite m5 migration (create+copy+drop+rename, 2 columns removed, 4+ columns preserved)
+- API endpoint: `POST /api/admin/models` (old create) → tombstone route returns 404 (include_in_schema=False); `GET /api/admin/models` list endpoint unaffected
+- Weight module: `sources.py` retained with deprecation note (dep_store namespace still uses); old `download_main` if-elif replaced with manifest fetcher dispatch; old create API schema removed
+
+**Added (M7.1)**:
+- Drift detection metrics (`cubie/core/observability/metrics.py`):
+  - `cubie_vram_drift_detected_total` counter (labels: model, kind=weight|inference)
+  - `cubie_vram_observed_mb` gauge (labels: model, kind)
+  - `record_vram_observation(model, kind, peak_mb, manifest_mb)`: peak → gauge; peak > manifest → counter++; manifest_mb=None shorts drift logic
+
+## Package Organization (v0.2 Final)
 
 ### `core/` — Shared Infrastructure
-Config (ServingConfig, Pydantic BaseSettings), pagination (cursor/page/limit normalization), security (Bearer token validation, rate limiting, URL safety), observability (logging, metrics), GPU device detection (`gpu.py`), HuggingFace utilities (`hf.py`).
+Config, pagination, security, observability, GPU detection, HuggingFace utilities.
 
 ### `task/` — Async Task Orchestration
-- **`engine/` (6 Mixin: May 6)**: AsyncGen3DEngine split from 442L monolith. Mixins: `LifecycleMixin` (start/stop), `TasksMixin` (submit/list/cancel), `WorkerLoopMixin` (claim/load), `CleanupMixin` (garbage collect), `PrewarmMixin` (startup preload). All 17 instance attrs declared in main `__init__`.
-- **`pipeline/` (5 Mixin: May 5)**: PipelineCoordinator split from 456L monolith. Mixins: `LifecycleMixin`, `ExecutionMixin`, `GPUStageMixin`, `PublishMixin`, `RecoveryMixin`. All instance attrs in main `__init__`. OOM recovery + GPU stage scheduling fully preserved.
-- **`store/` (6 modules)**: SQLite persistence; cursor leak fixed (concurrent write safety)
-- Other: `eta.py` (ETA calculation), `events.py` (Event queue), `webhook.py` (Webhook dispatch, 3 retries), `sequence.py` (RequestSequence + TaskStatus)
+- **`engine/` (6 Mixin)**: LifecycleMixin, TasksMixin, WorkerLoopMixin, CleanupMixin, PrewarmMixin. All 17 instance attrs in main __init__.
+- **`pipeline/` (5 Mixin)**: LifecycleMixin, ExecutionMixin, GPUStageMixin, PublishMixin, RecoveryMixin. OOM recovery + GPU scheduling preserved.
+- **`store/` (6 modules)**: SQLite persistence; cursor leak fixed.
+- Other: eta.py, events.py, webhook.py, sequence.py
 
 State machine: `QUEUED → PREPROCESSING → GPU_QUEUED → GPU_SS → GPU_SHAPE → GPU_MATERIAL → EXPORTING → UPLOADING → SUCCEEDED`. Crash recovery: QUEUED/PREPROCESSING → re-enqueue; GPU+ → force FAILED.
 
 ### `vram/` — GPU Memory Management
-**`allocator/` (8 Mixin: May 6)**: VRAMAllocator split from 1026L (largest file). 7 Mixin pattern: `ConfigMixin`, `WeightMixin`, `InferenceMixin`, `BookingMixin`, `EvictionMixin`, `ProbeMixin`, `MetricsMixin`. All 25+ instance attrs in main `__init__`. 
+**`allocator/` (8 Mixin)**: ConfigMixin, WeightMixin, InferenceMixin, BookingMixin, EvictionMixin, ProbeMixin, MetricsMixin. All 25+ instance attrs in __init__. C901 fixes applied. Allocator-registry sync bug fixed via listener pattern + stale-entry guard.
 
-**C901 fixes (Stage Q)**: `request_inference` (C15→≤10), `apply_external_baselines` (C11→≤10) via helper extraction. VRAM allocation, eviction, and migration logic fully preserved.
-
-**Bug fix (Stage U)**: Fixed pre-existing allocator-registry desynchronization introduced in VRAM management overhaul (`c204aac`). When `evict_worker` evicted a candidate, registry entry became stale (state="ready" but worker._runtime=None). Solution: (1) Listener pattern — `allocator.add_eviction_listener(registry.on_external_eviction)` notifies registry post-eviction; (2) Guard in `wait_ready` — detects stale entry (`weight_allocated=False` while state="ready"), resets entry and retriggers load instead of raising RuntimeError.
-
-Other modules: `probe.py` (NVML-based free VRAM sampling), `helpers.py` (Inference VRAM clamping, device capacity detection).
+Other: probe.py, helpers.py.
 
 ### `model/` — Model Lifecycle & Providers
-**Recent splits (May 5–6)**:
-- **`worker/` (5 Mixin: May 5)**: ModelWorker split from 518L. Mixins: `LifecycleMixin` (load/evict/unload), `InferenceMixin` (run_batch + `run_inference` backward-compat alias), `VRAMEstimateMixin` (VRAM tracking + OOM recovery). All 12 instance attrs in main `__init__`. EMA coefficients (0.7/0.3), OOM bump (1.5x), weight estimation (max(int(round(total*0.75)), 1)) fully preserved.
-- **`registry/` (5 Mixin: May 5)**: ModelRegistry split from 429L. Mixins: `LifecycleMixin` (load/reload/unload), `QueriesMixin` (state/runtime queries), `ListenersMixin` (model_loaded/unloaded/weight_measured). Core state: `_entries` dict (state machine: not_loaded/loading/ready/error/unloading), `_lock` (asyncio.Lock).
-- **`dep_store/` (5 files: May 5)**: DepInstanceStore + ModelDepRequirementsStore split from 458L monolith. Composition pattern: `__init__.py` defines base + classes, submodules (instance_queries, instance_mutations, normalize, migrations) share `_db/_lock` via store reference.
-- **`gpu/` (4 files)**: GPU worker abstraction, lifecycle mgmt, child process entry, message serialization
-- **`weight/` (5 files)**: Weight sourcing (HuggingFace/URL/Local), dependency tracking, archive extraction
-- **`store/` (5 files)**: Model registry persistence (VRAM measurements, download state tracking)
-- **`providers/`**: Trellis2 / HunYuan3D-2 / Step1X-3D (implementations, mock + real modes)
-- Other: `scheduler.py` (loading policy, LRU), `factory.py` (provider runtime factory), `types.py` (ModelRuntime / ModelRegistryLoadError), `errors.py` (friendly_model_error_message + provider error facade), `dep_paths.py` (dependency path resolution)
+- **`manifest/`** (NEW, M1): Schema + parser + inheritance + types + migration utilities
+- **`fetcher/`** (NEW, M2): Protocol + 6 implementations + dispatcher
+- **`worker/` (5 Mixin)**: LifecycleMixin, InferenceMixin, VRAMEstimateMixin. EMA/OOM logic preserved.
+- **`registry/` (5 Mixin)**: LifecycleMixin, QueriesMixin, ListenersMixin. State machine intact.
+- **`dep_store/` (5 files)**: Composition pattern; DepInstanceStore + ModelDepRequirementsStore.
+- **`weight/` (5 files)**: Weight sourcing + downloader (now fetcher-dispatched) + deps. HF/URL/Local/dep_ref routing via Fetcher.
+- **`gpu/` (4 files)**: GPU worker lifecycle, subprocess config (manifest field added), message serialization.
+- **`providers/`**: 3 real (Trellis2, Hunyuan3D, Step1X3D) + 3 mock. All implement `declared_components()` + `from_manifest()` + `metadata_only_from_manifest()`. Builtin manifest.yaml per provider.
+- **`store/` (5 files)**: Model registry persistence (manifest_json column, weight_source / hf_repo_id dropped). Migration m4 + m5.
+- Other: scheduler.py (LRU), factory.py (45 lines after extraction), types.py (ModelRuntime), errors.py, dep_paths.py.
 
 ### `auth/` — Authentication & API Keys
-**`api_key_store/` (6 files: May 5)**: ApiKeyStore split from 379L monolith. Composition pattern: `__init__.py` (facade), `queries.py` (read paths), `mutations.py` (write paths with lock), `normalize.py` (serialization), `migrations.py` (schema), `constants.py` (USER_KEY_SCOPE/METRICS_SCOPE). Static Bearer token persistence, rate limiting per key.
+**`api_key_store/` (6 files)**: Composition pattern. Static Bearer persistence, rate limiting per key.
 
-Other: `helpers.py` (API key validation, hashing, store selection)
+Other: helpers.py.
 
 ### `settings/` — Configuration Persistence
-- `store.py`: Server settings (max_loaded_models, gpu_disabled_devices, tasks_per_slot)
+store.py: max_loaded_models, gpu_disabled_devices, tasks_per_slot.
 
 ### `stage/` — Pipeline Stages
-Three-stage processing (renamed from `stages/`, May 2026):
-1. **PreprocessStage** (317 lines): Download/validate image, format conversion
-2. **GPUStage** (671 lines): GPU slot allocation, worker process mgmt, provider invocation
-3. **ExportStage** (784 lines): GLB post-processing, preview PNG rendering, artifact storage
+Three-stage processing:
+1. **PreprocessStage** (317 lines): Download/validate image, format conversion.
+2. **GPUStage** (671 lines): GPU slot allocation, worker process mgmt, provider invocation.
+3. **ExportStage** (784 lines): GLB post-processing, preview rendering, artifact storage.
 
 ### `artifact/` — Asset Storage & Management
-- `store.py`: Unified artifact I/O (Local + MinIO backends)
-- `manifest.py`: SQLite manifest tracking, atomic delete + rebuild
-- `types.py`: ArtifactRecord dataclass
-- `utils.py`: Temp path management, content-type detection
-- `object_client.py`: S3-compatible client abstraction
-- `backends/`: local.py + minio.py (Backend implementations)
+store.py (unified I/O), manifest.py (SQLite tracking, atomic ops), types.py, utils.py, object_client.py, backends/ (local + MinIO).
 
-Strategy: filesystem + manifest (avoids S3 URL expiry, enables atomic ops).
+## AppContainer & API
 
-## AppContainer
+Dependency container in `api/server.py::create_app()`: 17 objects (config, devices, stores, services, providers, etc.). Injected via closure into all routes.
 
-Dependency container in `api/server.py::create_app()`, injected into all routes via closure. Contains 17 objects: config, all_device_ids, disabled_devices, task_store, api_key_store, rate_limiter, artifact_store, preview_renderer_service, model_registry, pipeline, engine, model_store, dep_instance_store, model_dep_requirements_store, settings_store, vram_allocator, model_scheduler, weight_manager. Routes instantiated per-router via closure builder pattern.
+**api/routers/** (13 + subpackages):
+- Infrastructure: health, metrics, spa
+- Public: upload, tasks (SSE), public_models
+- Admin Models: handlers, manifest_upload (NEW), downloads
+- Admin Config: settings, admin_deps, admin_hf, admin_keys
+- Admin Ops: admin_storage, admin_gpu, admin_dashboard, admin_tasks
+- Dev: dev_proxy
 
-## API Structure (Complete)
+## Testing & Validation
 
-**server.py**: Refactored from 2551 → 257 lines. Core responsibilities:
-- AppContainer dataclass (17 fields)
-- VramEstimateDecision + VRAM estimate utilities
-- create_app() factory: container construction, router registration, middleware setup, lifespan
+`tests/` mirrored to domains. Root conftest.py: sole sys.path source. **300 tests passed** (baseline 223 + new):
+- test_manifest.py (30 tests): schema, inheritance, path safety, frozen
+- test_fetcher.py (9 tests): multi-source, mocked (no real network)
+- test_provider_manifest.py (10 tests): builtin loading, declared vs. manifest, drift, metadata_only, seeding
+- test_store_migrations.py (4 tests): m4/m5 backfill, column drops, legacy compositing
+- test_admin_models_manifest.py (13 tests): provider manifest GET, YAML/JSON upload, extends, drift, 404 cases
+- test_vram_observation_metrics.py (3 tests): drift detection, metric export, None manifest short-circuit
 
-**routers/** (Complete reorg): 13 root-level files + 3 subpackages organized by business domain:
-- **Infrastructure**: health.py (3 routes: /health, /readiness, /ready), metrics.py (Prometheus), spa.py (/, /static/*)
-- **Public API**: upload.py (/v1/upload), tasks/ (/v1/tasks + SSE), public_models.py (/v1/models)
-- **Admin Models**: admin/models/ (4 files)
-- **Admin Config**: admin/settings/ (3 files + update.py with C901 fix), admin_deps.py, admin_hf.py, admin_keys.py
-- **Admin Ops**: admin_storage.py, admin_gpu.py, admin_dashboard.py, admin_tasks.py
-- **Dev**: dev_proxy.py (dev-only request forwarding), helpers/auth.py (API token validators)
-
-**preflight.py**: Moved to `cubie/api/preflight.py`; initialization sanity checks; dead code removed.
-
-**app_components.py** (217L): build_app_components() factory instantiates all 17 container objects.
-**app_lifecycle.py** (109L): initialize_app_container() + close_app_container() — startup/shutdown logic.
-
-## Structure Polish V1-V6 (May 6-7, 2026)
-
-### Facade Boundaries (P0a-P0e consolidation)
-
-- 8 domain facades now keep explicit `__all__`: `core`, `task`, `vram`, `model`, `stage`, `artifact`, `auth`, `settings`
-- Cross-domain callers use facade-first imports by default (provider implementation paths remain explicit)
-- Deep imports are constrained to whitelisted cases:
-  - `cubie.model.providers.*` (lazy provider loading policy)
-  - facade re-export locations (`cubie/<domain>/__init__.py`)
-  - test fixture/module alias imports
-  - same-domain sibling imports needed by package init ordering
-  - intentional internal/private deep paths (`artifact` internals, registry private symbols, GPU subsystem via `cubie.model.gpu` / `cubie.model.worker`)
-- Subpackage `__init__.py` exports were tightened: mixins remain internal; only stable public types/functions are exported
-
-### Naming and File Layout Corrections
-
-- Admin routers flattened into domain packages: `api/routers/admin/<name>/__init__.py` replaces legacy `admin_<name>.py`
-- `model/gpu_scheduler.py` moved to `model/gpu/scheduler.py`
-- `stage/gpu/stage.py` and `stage/preprocess/stage.py` flattened to `stage/gpu_stage.py` and `stage/preprocess_stage.py`
-- Runtime naming fixed: `model/runtime.py` renamed to `model/factory.py`; runtime dataclass moved to `model/types.py`
-- Error/helper placement fixed: `friendly_model_error_message` migrated to `model/errors.py`
-- Logger naming fixed: `vram/helpers.py` now logs under `cubie.vram.helpers`
-- Artifact store factory ownership clarified: `build_artifact_store` is colocated in `api/app_components.py`; `api/helpers/artifacts.py` focuses on preview rendering helpers
-
-### Dead Code and Compatibility Cleanup
-
-- `model/registry/compat.py` dead compatibility branches were removed after caller audit
-- Registry foundational types/helpers were moved out of compat naming into durable type modules (`model/types.py`, registry-local modules)
-
-### V1-V6 to P-Item Mapping
-
-| Stage | P items covered | Key outputs |
-|---|---|---|
-| V1 | P1, P2, P3 (+P0a/P0d partial) | admin route package move, GPU scheduler rename, stage flattening, initial stage facade imports |
-| V2 | P4, P8(partial), P7 (+P0a/P0d partial) | `model/types.py` extraction, circular import cleanup, vram logger naming fix |
-| V3 | P5 (+P0a partial) | registry/compat audit + dead path cleanup, model facade strengthening |
-| V4 | P6 (+P0a partial) | `friendly_model_error_message` moved to `model/errors.py`, task helper scope narrowed |
-| V5 | P9, P8(completed) (+P0a partial) | `runtime.py` → `factory.py`, runtime type ownership finalized |
-| V6.1/V6.2 | P0a/P0b/P0d/P0e major sweep | facade `__all__` expansion, cross-domain import rewrite, subpackage export tightening |
-| V6.3 | P11 + V6 closure docs | artifact factory migration to app components, snapshot alignment, final verification/reporting |
-
-## Testing Structure (v0.2)
-
-`tests/` mirrored to domain subdirectories: api/, auth/, model/, settings/, stage/, task/, vram/. Root `conftest.py` is sole source of truth for sys.path. 223 tests passed (includes 2 new allocator-registry sync tests from Stage U).
+Adjustments:
+- test_model_worker: removed measurement callback expectations
+- test_model_registry: removed weight_measured listener, stale entry guard tests added
+- test_api: fixture updates for manifest-based seeding
 
 ## Code Quality
 
-- **Pre-stages A–J (April 2026)**: 398 ruff errors
-- **Post-stages K–U (May 6 2026)**: **0 C901 errors** (all eliminated)
-  - Stage R: update_settings C901 (36→≤10) via 9 field validators
-  - Stage S: migrate_missing_deps C901 (13→≤10) via 2 helpers
-  - Stage Q: allocator C901 (C15 request_inference + C11 apply_external_baselines → ≤10 each) via helper extraction
-  - All 9 monolith splits (K–P) + setattr cleanup (T) = 0 new violations
+**Post-M7 (May 15, 2026)**: **0 C901 violations** (all eliminated A–U)
+- C901 fixes (R, S, Q) + monolith splits (K–P) + helper extraction (M7.4)
+- Vendor exclusions: `model/providers/{trellis2,step1x3d}/ext/` + `model/providers/hunyuan3d/pipeline/`
+- Ruff: all checks passing
 
-Vendor exclusions (updated May 2026): `model/providers/{trellis2,step1x3d}/ext/` (CUDA extensions) + `model/providers/hunyuan3d/pipeline/` (vendor fork).
-
-## Import Dependency Status (Post-Stages K–U)
-
-✅ **Zero reverse dependencies**: all 8 domain packages → api/ (expected, api is client layer). All monolith splits preserved public API with 0 external import changes:
-- Stage K `dep_store.py` → `cubie/model/dep_store/`: 6 sites unchanged
-- Stage L `worker.py` → `cubie/model/worker/`: 6 sites unchanged (including test monkeypatch paths audited per Stage J lesson)
-- Stage M `registry.py` → `cubie/model/registry/`: 13 sites unchanged (14 imports including ModelRuntime + error type)
-- Stage N `api_key_store.py` → `cubie/auth/api_key_store/`: 6 sites unchanged (including constants re-export)
-- Stage O `pipeline.py` → `cubie/task/pipeline/`: 4 sites unchanged
-- Stage P `engine.py` → `cubie/task/engine/`: 4 sites unchanged (3 app-level + 1 test)
-- Stage Q `allocator.py` → `cubie/vram/allocator/`: 13 sites unchanged (all public names re-exported)
-
-Top-level import validation baseline: `grep "from cubie.api" cubie/{vram,model,core,task,stage,artifact,auth,settings}` returns empty.
+**Import dependencies**: Zero reverse dependencies (all 8 domains → api). Public API preserved:
+- Manifest, Fetcher, Provider manifest protocols all new, no BC constraints
+- model_store, model_registry, weight_manager facades stable
+- drop of weight_source / measurement_callback / from_pretrained BC is clean (no hanging imports)
 
 ## Refactoring History (May 2026)
 
-Series of 21 cleanup stages (A–U), completed May 3–6:
+**Stages A–U (13 commits, May 3–15)**:
+1. **A–J** (May 3–5): Extracted helpers, split API, reorganized routers
+2. **K–P** (May 5): 6 monolith splits via Mixin pattern
+3. **Q** (May 6): Allocator split (1026 → 8 files), C901 fixes, allocator-registry sync bug
+4. **R–S** (May 5–6): C901 fixes (settings, dep_store)
+5. **T** (May 6): Pipeline setattr cleanup
+6. **U** (May 6): Allocator-registry sync bugfix
+7. **M1–M7.4** (May 8–9): Manifest schema, Fetcher abstraction, Provider interface, DB migration, Admin UI, legacy cleanup, factory helpers
 
-**Initial Cleanup (Stages A–J, May 3–5)**: Extracted helpers, split API, reorganized routers, eliminated 2 monoliths (weight.py, store.py, gpu_subprocess.py).
+All 21 cleanup stages + manifest work complete; tests 300 passed; imports verified; all violations eliminated.
 
-**Monolith Split Batch (Stages K–P, May 5)**: Split 6 large files using Mixin pattern:
-- **K** (May 5): dep_store.py (458L) → dep_store/ (5 files, max 180L). Composition pattern with shared `_SQLiteStore` base.
-- **L** (May 5): worker.py (518L) → worker/ (5 Mixin files, max 191L). Complex state access (12 attrs across 4 slices) → Mixin inheritance. EMA/OOM logic preserved.
-- **M** (May 5): registry.py (429L) → registry/ (5 Mixin files, max 186L). State machine (not_loaded/loading/ready/error/unloading) fully preserved.
-- **N** (May 5): api_key_store.py (379L) → api_key_store/ (6 files, max 160L). Composition pattern; constants re-exported.
-- **O** (May 5): pipeline.py (456L) → pipeline/ (5 Mixin files, max 112L). OOM recovery + GPU scheduling logic intact.
-- **P** (May 5): engine.py (442L) → engine/ (6 Mixin files, max 198L). 17 instance attrs, worker loop scheduling intact.
-
-**Giant Allocator Split + C901 Fixes (Stage Q, May 6)**: allocator.py (1026L, largest file) → allocator/ (8 Mixin files, max 299L, plus InferenceLease). Simultaneous C901 fix: `request_inference` (C15→≤10), `apply_external_baselines` (C11→≤10) via helpers. VRAM allocation/eviction/migration logic 100% preserved; outcome strings & EMA coefficients identical.
-
-**C901 Fixes (Stages R–S, May 5–6)**:
-- **R** (May 5): update_settings C901 (36→≤10) via 9 field validators (defaultProvider, queueMaxSize, maxLoadedModels, maxTasksPerSlot, externalVramWaitTimeoutSeconds, internalVramWaitTimeoutSeconds, gpuDisabledDevices, rateLimitPerHour, rateLimitConcurrent). 422 error strings identical.
-- **S** (May 5): migrate_missing_deps C901 (13→≤10) via `_resolve_or_create_instance` + `_ensure_dep_instances_table` helpers. stdout format unchanged.
-
-**Cleanup (Stages T–U, May 6)**:
-- **T** (May 6): Pipeline/lifecycle.py setattr workaround cleanup. 2 lines: `setattr(self, "_started", v)` → `self._started = v` (proper Python attribute mutation, not grep-evading).
-- **U** (May 6): Fix allocator-registry desynchronization bug (pre-existing, from VRAM management overhaul `c204aac`). Root cause: `evict_worker` directly evicts candidate without notifying registry, leaving stale `state="ready"` entries. Fix: (1) Listener pattern — allocator notifies registry post-eviction; (2) wait_ready guard — detects stale entries via `weight_allocated=False`, resets entry and retriggers load. 2 new tests + no behavior change.
-
-All stages complete, tests 223 passed, imports verified, all C901 violations resolved.

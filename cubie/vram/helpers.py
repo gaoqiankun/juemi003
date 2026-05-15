@@ -35,10 +35,15 @@ def resolve_total_vram_mb(model_definition: dict[str, Any]) -> int | None:
     return normalize_vram_mb(model_definition.get("min_vram_mb"))
 
 def resolve_weight_vram_mb(model_definition: dict[str, Any]) -> int:
-    explicit_weight = normalize_vram_mb(model_definition.get("weight_vram_mb"))
+    from cubie.model.manifest import resolve_manifest_inference
+
+    inference_hints = resolve_manifest_inference(model_definition)
+    explicit_weight = normalize_vram_mb(inference_hints.weight_vram_mb)
     if explicit_weight is not None:
         return explicit_weight
-    total_vram_mb = resolve_total_vram_mb(model_definition)
+    total_vram_mb = normalize_vram_mb(inference_hints.vram_mb)
+    if total_vram_mb is None:
+        total_vram_mb = resolve_total_vram_mb(model_definition)
     if total_vram_mb is None:
         return 1
     return max(int(round(total_vram_mb * _DEFAULT_WEIGHT_RATIO)), 1)

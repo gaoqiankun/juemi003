@@ -112,7 +112,7 @@ class StorageScannerMixin:
 
 
 async def append_model_storage_entries(model_store, seen: set[str], entries: list) -> None:
-    # Known model paths (including local weight_source outside cache_dir)
+    # Known model paths, including local paths outside cache_dir.
     for m in await model_store.list_models(include_pending=False):
         resolved = m.get("resolved_path") or ""
         if not resolved:

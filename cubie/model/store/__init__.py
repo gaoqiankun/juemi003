@@ -5,6 +5,8 @@ from pathlib import Path
 
 import aiosqlite
 
+from cubie.model.providers.manifest import builtin_provider_manifest_json
+
 from .migrations import MigrationsMixin
 from .mutations import MutationsMixin
 from .normalize import (
@@ -14,7 +16,6 @@ from .normalize import (
     normalize_optional_text,
     normalize_optional_vram_mb,
     normalize_vram_gb,
-    normalize_weight_source,
     row_to_dict,
     utcnow_iso,
 )
@@ -28,7 +29,6 @@ __all__ = (
     "normalize_optional_text",
     "normalize_optional_vram_mb",
     "normalize_vram_gb",
-    "normalize_weight_source",
     "row_to_dict",
     "utcnow_iso",
 )
@@ -44,9 +44,8 @@ _SEED_MODELS = [
         "is_default": 1,
         "min_vram_mb": 24000,
         "vram_gb": 24.0,
-        "weight_vram_mb": 16000,
-        "inference_vram_mb": 8000,
         "config_json": "{}",
+        "manifest_json": builtin_provider_manifest_json("trellis2"),
     },
     {
         "id": "hunyuan3d",
@@ -57,9 +56,8 @@ _SEED_MODELS = [
         "is_default": 0,
         "min_vram_mb": 24000,
         "vram_gb": 24.0,
-        "weight_vram_mb": 16000,
-        "inference_vram_mb": 8000,
         "config_json": "{}",
+        "manifest_json": builtin_provider_manifest_json("hunyuan3d"),
     },
     {
         "id": "step1x3d",
@@ -70,9 +68,8 @@ _SEED_MODELS = [
         "is_default": 0,
         "min_vram_mb": 27000,
         "vram_gb": 27.0,
-        "weight_vram_mb": 18000,
-        "inference_vram_mb": 9000,
         "config_json": "{}",
+        "manifest_json": builtin_provider_manifest_json("step1x3d"),
     },
 ]
 
@@ -99,7 +96,6 @@ class ModelStore:
                 provider_type TEXT NOT NULL,
                 display_name TEXT NOT NULL,
                 model_path TEXT NOT NULL,
-                weight_source TEXT NOT NULL DEFAULT 'huggingface',
                 download_status TEXT NOT NULL DEFAULT 'done',
                 download_progress INTEGER NOT NULL DEFAULT 100,
                 download_speed_bps INTEGER NOT NULL DEFAULT 0,
@@ -109,8 +105,7 @@ class ModelStore:
                 is_default INTEGER NOT NULL DEFAULT 0,
                 min_vram_mb INTEGER NOT NULL DEFAULT 24000,
                 vram_gb REAL,
-                weight_vram_mb INTEGER,
-                inference_vram_mb INTEGER,
+                manifest_json TEXT,
                 config_json TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -118,9 +113,9 @@ class ModelStore:
             """
         )
         await self.ensure_vram_gb_column()
-        await self.ensure_vram_split_columns()
         await self.ensure_download_columns()
         await self.migrate_trellis2_weight_vram()
+        await self.ensure_manifest_json_migration()
         await self._db.commit()
 
         async with self._db.execute(
@@ -134,19 +129,17 @@ class ModelStore:
                     """
                     INSERT INTO model_definitions
                         (id, provider_type, display_name, model_path,
-                         weight_source, download_status, download_progress,
-                         resolved_path,
+                         download_status, download_progress, resolved_path,
                          is_enabled, is_default, min_vram_mb, vram_gb,
-                         weight_vram_mb, inference_vram_mb, config_json,
+                         manifest_json, config_json,
                          created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         seed["id"],
                         seed["provider_type"],
                         seed["display_name"],
                         seed["model_path"],
-                        "huggingface",
                         "pending",
                         0,
                         None,
@@ -154,8 +147,7 @@ class ModelStore:
                         seed["is_default"],
                         seed["min_vram_mb"],
                         seed["vram_gb"],
-                        seed["weight_vram_mb"],
-                        seed["inference_vram_mb"],
+                        seed["manifest_json"],
                         seed["config_json"],
                         now,
                         now,
@@ -209,7 +201,6 @@ class ModelStore:
         provider_type: str,
         display_name: str,
         model_path: str,
-        weight_source: str = "huggingface",
         download_status: str = "done",
         download_progress: int = 100,
         download_speed_bps: int = 0,
@@ -217,8 +208,6 @@ class ModelStore:
         resolved_path: str | None = None,
         min_vram_mb: int = 24000,
         vram_gb: float | None = None,
-        weight_vram_mb: int | None = None,
-        inference_vram_mb: int | None = None,
         config: dict | None = None,
     ) -> dict:
         return await self._mutations.create_model(
@@ -226,7 +215,6 @@ class ModelStore:
             provider_type=provider_type,
             display_name=display_name,
             model_path=model_path,
-            weight_source=weight_source,
             download_status=download_status,
             download_progress=download_progress,
             download_speed_bps=download_speed_bps,
@@ -234,13 +222,19 @@ class ModelStore:
             resolved_path=resolved_path,
             min_vram_mb=min_vram_mb,
             vram_gb=vram_gb,
-            weight_vram_mb=weight_vram_mb,
-            inference_vram_mb=inference_vram_mb,
             config=config,
         )
 
     async def update_model(self, model_id: str, **updates: object) -> dict | None:
         return await self._mutations.update_model(model_id, **updates)
+
+    async def update_vram_hint(
+        self,
+        model_id: str,
+        field_name: str,
+        value: object,
+    ) -> dict | None:
+        return await self._mutations.update_vram_hint(model_id, field_name, value)
 
     async def delete_model(self, model_id: str) -> bool:
         return await self._mutations.delete_model(model_id)
@@ -276,6 +270,9 @@ class ModelStore:
 
     async def ensure_vram_split_columns(self) -> None:
         await self._migrations.ensure_vram_split_columns()
+
+    async def ensure_manifest_json_migration(self) -> None:
+        await self._migrations.ensure_manifest_json_migration()
 
     async def ensure_download_columns(self) -> None:
         await self._migrations.ensure_download_columns()

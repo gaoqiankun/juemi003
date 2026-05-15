@@ -16,6 +16,7 @@ from cubie.model.gpu.messaging import (
     make_progress_publisher,
     send_error_response,
 )
+from cubie.model.manifest import ResolvedManifest
 from cubie.model.providers.hunyuan3d.provider import Hunyuan3DProvider
 from cubie.model.providers.step1x3d.provider import Step1X3DProvider
 from cubie.model.providers.trellis2.provider import Trellis2Provider
@@ -26,6 +27,7 @@ class WorkerProcessConfig:
     provider_name: str
     model_path: str
     dep_paths: dict[str, str] = field(default_factory=dict)
+    manifest: ResolvedManifest | None = None
 
 
 def worker_process_main(
@@ -173,21 +175,18 @@ def capture_cuda_baseline_mb() -> tuple[Any | None, Any | None, int | None, int 
 def build_process_provider(process_config: WorkerProcessConfig) -> BaseModelProvider:
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    manifest = process_config.manifest
+    if manifest is None:
+        raise ModelProviderConfigurationError(
+            "GPU worker requires a resolved manifest for provider "
+            f"{process_config.provider_name}"
+        )
     if process_config.provider_name == "trellis2":
-        return Trellis2Provider.from_pretrained(
-            process_config.model_path,
-            dep_paths=process_config.dep_paths,
-        )
+        return Trellis2Provider.from_manifest(manifest)
     if process_config.provider_name == "hunyuan3d":
-        return Hunyuan3DProvider.from_pretrained(
-            process_config.model_path,
-            dep_paths=process_config.dep_paths,
-        )
+        return Hunyuan3DProvider.from_manifest(manifest)
     if process_config.provider_name == "step1x3d":
-        return Step1X3DProvider.from_pretrained(
-            process_config.model_path,
-            dep_paths=process_config.dep_paths,
-        )
+        return Step1X3DProvider.from_manifest(manifest)
     raise ModelProviderConfigurationError(
         f"unsupported MODEL_PROVIDER in GPU worker: {process_config.provider_name}"
     )

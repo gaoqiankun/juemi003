@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Callable, cast
+from typing import Any, cast
 
 import pytest
 
 from cubie.model import BaseModelProvider, GenerationResult, ModelRuntime
 from cubie.model.gpu import GPUSlotScheduler, GPUWorkerHandle
+from cubie.model.manifest import (
+    legacy_model_row_to_manifest_json,
+    update_manifest_inference_hint,
+)
 from cubie.model.worker import ModelWorker
 from cubie.vram import VRAMAllocator, WeightAllocation
 
@@ -28,6 +32,21 @@ class FakeModelStore:
         self.updates.append((model_id, dict(updates)))
         return dict(row)
 
+    async def update_vram_hint(
+        self,
+        model_id: str,
+        field_name: str,
+        value: object,
+    ) -> dict[str, Any] | None:
+        row = self._rows.setdefault(model_id, _model_row(model_id, 1, 1))
+        row["manifest_json"] = update_manifest_inference_hint(
+            row["manifest_json"],
+            field_name,
+            value,
+        )
+        self.updates.append((model_id, {field_name: value}))
+        return dict(row)
+
 
 class FakeGPUWorker:
     def __init__(
@@ -37,7 +56,6 @@ class FakeGPUWorker:
         device_id: str,
         startup_weight_mb: int,
         outcomes: list[Exception | list[GenerationResult]],
-        measurement_callback: Callable[[str, str, int], None] | None,
         model_id: str,
         measured_peak_mb: int = 2400,
     ) -> None:
@@ -45,9 +63,9 @@ class FakeGPUWorker:
         self.device_id = device_id
         self.startup_weight_mb = startup_weight_mb
         self._outcomes = list(outcomes)
-        self._measurement_callback = measurement_callback
         self._model_id = model_id
         self._measured_peak_mb = measured_peak_mb
+        self._last_inference_peak_mb: int | None = None
         self.start_calls = 0
         self.stop_calls = 0
         self.run_calls = 0
@@ -75,13 +93,13 @@ class FakeGPUWorker:
             if isinstance(outcome, Exception):
                 raise outcome
             result = outcome
-        if self._measurement_callback is not None:
-            self._measurement_callback(
-                self._model_id,
-                self.device_id,
-                self._measured_peak_mb,
-            )
+        self._last_inference_peak_mb = self._measured_peak_mb
         return result
+
+    def consume_latest_inference_peak_mb(self) -> int | None:
+        peak_mb = self._last_inference_peak_mb
+        self._last_inference_peak_mb = None
+        return peak_mb
 
 
 class BusyWorker:
@@ -115,27 +133,38 @@ def _runtime_with_worker(model_name: str, worker: FakeGPUWorker) -> ModelRuntime
     )
 
 
+def _model_row(model_id: str, weight_mb: int, inference_mb: int) -> dict[str, Any]:
+    return {
+        "id": model_id,
+        "manifest_json": legacy_model_row_to_manifest_json(
+            {
+                "id": model_id,
+                "provider_type": "trellis2",
+                "display_name": model_id,
+                "model_path": "owner/repo",
+                "weight_source": "huggingface",
+                "min_vram_mb": weight_mb + inference_mb,
+                "weight_vram_mb": weight_mb,
+                "inference_vram_mb": inference_mb,
+            }
+        ),
+    }
+
+
 def test_model_worker_evict_flow_releases_weight_and_unregisters() -> None:
     async def scenario() -> None:
         allocator = VRAMAllocator(device_totals_mb={"0": 24_000})
         store = FakeModelStore(
-            {
-                "trellis2": {
-                    "id": "trellis2",
-                    "weight_vram_mb": 12_000,
-                    "inference_vram_mb": 2_000,
-                }
-            }
+            {"trellis2": _model_row("trellis2", 12_000, 2_000)}
         )
         created_workers: list[FakeGPUWorker] = []
 
-        async def factory(model_name: str, *, device_id: str, measurement_callback=None):
+        async def factory(model_name: str, *, device_id: str):
             worker = FakeGPUWorker(
                 worker_id=f"gpu-{device_id}",
                 device_id=device_id,
                 startup_weight_mb=12_500,
                 outcomes=[[GenerationResult(mesh={"ok": True})]],
-                measurement_callback=measurement_callback,
                 model_id=model_name,
             )
             created_workers.append(worker)
@@ -162,27 +191,18 @@ def test_model_worker_migrates_on_inference_allocation_response() -> None:
         allocator._MIGRATION_WAIT_SECONDS = 0.01
         store = FakeModelStore(
             {
-                "model-a": {
-                    "id": "model-a",
-                    "weight_vram_mb": 12_000,
-                    "inference_vram_mb": 4_000,
-                },
-                "blocker": {
-                    "id": "blocker",
-                    "weight_vram_mb": 9_000,
-                    "inference_vram_mb": 2_000,
-                },
+                "model-a": _model_row("model-a", 12_000, 4_000),
+                "blocker": _model_row("blocker", 9_000, 2_000),
             }
         )
         created_workers: list[FakeGPUWorker] = []
 
-        async def factory(model_name: str, *, device_id: str, measurement_callback=None):
+        async def factory(model_name: str, *, device_id: str):
             worker = FakeGPUWorker(
                 worker_id=f"gpu-{device_id}-{len(created_workers)}",
                 device_id=device_id,
                 startup_weight_mb=12_000,
                 outcomes=[[GenerationResult(mesh={"ok": True})]],
-                measurement_callback=measurement_callback,
                 model_id=model_name,
             )
             created_workers.append(worker)
@@ -221,27 +241,47 @@ def test_model_worker_migrates_on_inference_allocation_response() -> None:
     asyncio.run(scenario())
 
 
+def test_model_worker_weight_measurement_does_not_update_booking_or_store() -> None:
+    async def scenario() -> None:
+        allocator = VRAMAllocator(device_totals_mb={"0": 24_000})
+        store = FakeModelStore(
+            {"trellis2": _model_row("trellis2", 12_000, 2_000)}
+        )
+
+        async def factory(model_name: str, *, device_id: str):
+            worker = FakeGPUWorker(
+                worker_id=f"gpu-{device_id}",
+                device_id=device_id,
+                startup_weight_mb=12_500,
+                outcomes=[[GenerationResult(mesh={"ok": True})]],
+                model_id=model_name,
+            )
+            return _runtime_with_worker(model_name, worker)
+
+        worker = ModelWorker("trellis2", allocator, factory, store)
+        await worker.load()
+
+        assert worker.weight_vram_mb == 12_000
+        assert allocator.snapshot()["0"]["used_weight_vram_mb"] == 12_000
+        assert store.updates == []
+
+    asyncio.run(scenario())
+
+
 def test_model_worker_public_inference_estimate_helpers() -> None:
     async def scenario() -> None:
         allocator = VRAMAllocator(device_totals_mb={"0": 24_000})
         store = FakeModelStore(
-            {
-                "trellis2": {
-                    "id": "trellis2",
-                    "weight_vram_mb": 8_000,
-                    "inference_vram_mb": 1_000,
-                }
-            }
+            {"trellis2": _model_row("trellis2", 8_000, 1_000)}
         )
         created_workers: list[FakeGPUWorker] = []
 
-        async def factory(model_name: str, *, device_id: str, measurement_callback=None):
+        async def factory(model_name: str, *, device_id: str):
             worker = FakeGPUWorker(
                 worker_id=f"gpu-{device_id}",
                 device_id=device_id,
                 startup_weight_mb=8_000,
                 outcomes=[[GenerationResult(mesh={"ok": True})]],
-                measurement_callback=measurement_callback,
                 model_id=model_name,
                 measured_peak_mb=2_200,
             )
@@ -251,6 +291,7 @@ def test_model_worker_public_inference_estimate_helpers() -> None:
         worker = ModelWorker("trellis2", allocator, factory, store)
         await worker.load()
 
+        assert allocator.snapshot()["0"]["used_weight_vram_mb"] == 8_000
         estimate = worker.estimate_inference_mb({})
         assert estimate == 1_000
 
@@ -263,16 +304,13 @@ def test_model_worker_public_inference_estimate_helpers() -> None:
 
         assert result[0].mesh == {"ok": True}
         assert created_workers[0].run_calls == 1
-        assert worker.inference_vram_mb >= 2_200
+        assert worker.inference_vram_mb == 1_000
 
-        worker.on_inference_measured("trellis2", "0", 2_600)
+        created_workers[0]._last_inference_peak_mb = 2_600
         bump_target_mb = worker.resolve_oom_bump_target_mb()
-        assert bump_target_mb >= 2_600
+        assert bump_target_mb == 1_500
         await worker.apply_oom_bump_target_mb(bump_target_mb)
-        assert worker.inference_vram_mb > 1_000
-        assert any(
-            model_id == "trellis2" and "inference_vram_mb" in updates
-            for model_id, updates in store.updates
-        )
+        assert worker.inference_vram_mb == 1_000
+        assert store.updates == []
 
     asyncio.run(scenario())

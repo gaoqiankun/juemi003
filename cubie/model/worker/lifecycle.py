@@ -97,7 +97,6 @@ class LifecycleMixin:
             self.model_id,
             self._gpu_worker_factory,
             device_id=device_id,
-            measurement_callback=self.on_inference_measured,
         )
         if not runtime.workers:
             raise RuntimeError(f"model {self.model_id} runtime returned no workers")

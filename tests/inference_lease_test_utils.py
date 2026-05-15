@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, cast
+from typing import Any, cast
 
 from cubie.model import BaseModelProvider, GenerationResult, ModelRuntime
 from cubie.model.gpu import GPUSlotScheduler, GPUWorkerHandle
+from cubie.model.manifest import (
+    legacy_model_row_to_manifest_json,
+    update_manifest_inference_hint,
+)
 from cubie.model.worker import ModelWorker
 from cubie.stage import BaseStage, StageExecutionError, StageUpdateHandler
 from cubie.task import RequestSequence, TaskStatus
@@ -27,6 +31,21 @@ class FakeModelStore:
         self.updates.append((model_id, dict(updates)))
         return dict(row)
 
+    async def update_vram_hint(
+        self,
+        model_id: str,
+        field_name: str,
+        value: object,
+    ) -> dict[str, Any] | None:
+        row = self._rows.setdefault(model_id, model_row(model_id, 1, 1))
+        row["manifest_json"] = update_manifest_inference_hint(
+            row["manifest_json"],
+            field_name,
+            value,
+        )
+        self.updates.append((model_id, {field_name: value}))
+        return dict(row)
+
 
 class ScriptedGPUWorker:
     def __init__(
@@ -36,7 +55,6 @@ class ScriptedGPUWorker:
         device_id: str,
         startup_weight_mb: int,
         outcomes: list[Exception | list[GenerationResult]],
-        measurement_callback: Callable[[str, str, int], None] | None,
         model_id: str,
         measured_peak_mb: int = 2_400,
     ) -> None:
@@ -44,9 +62,9 @@ class ScriptedGPUWorker:
         self.device_id = device_id
         self.startup_weight_mb = startup_weight_mb
         self._outcomes = list(outcomes)
-        self._measurement_callback = measurement_callback
         self._model_id = model_id
         self._measured_peak_mb = measured_peak_mb
+        self._last_inference_peak_mb: int | None = None
         self.start_calls = 0
         self.stop_calls = 0
         self.run_calls = 0
@@ -74,13 +92,13 @@ class ScriptedGPUWorker:
             if isinstance(outcome, Exception):
                 raise outcome
             result = outcome
-        if self._measurement_callback is not None:
-            self._measurement_callback(
-                self._model_id,
-                self.device_id,
-                self._measured_peak_mb,
-            )
+        self._last_inference_peak_mb = self._measured_peak_mb
         return result
+
+    def consume_latest_inference_peak_mb(self) -> int | None:
+        peak_mb = self._last_inference_peak_mb
+        self._last_inference_peak_mb = None
+        return peak_mb
 
 
 class FakeTaskStore:
@@ -225,24 +243,39 @@ def runtime_with_worker(model_name: str, worker: ScriptedGPUWorker) -> ModelRunt
     )
 
 
+def model_row(model_id: str, weight_mb: int, inference_mb: int) -> dict[str, Any]:
+    return {
+        "id": model_id,
+        "manifest_json": legacy_model_row_to_manifest_json(
+            {
+                "id": model_id,
+                "provider_type": "trellis2",
+                "display_name": model_id,
+                "model_path": "owner/repo",
+                "weight_source": "huggingface",
+                "min_vram_mb": weight_mb + inference_mb,
+                "weight_vram_mb": weight_mb,
+                "inference_vram_mb": inference_mb,
+            }
+        ),
+    }
+
+
 async def build_loaded_worker(
     *,
     allocator: VRAMAllocator,
     outcomes: list[Exception | list[GenerationResult]],
     measured_peak_mb: int = 2_400,
 ) -> tuple[ModelWorker, ScriptedGPUWorker]:
-    store = FakeModelStore(
-        {"trellis2": {"id": "trellis2", "weight_vram_mb": 8_000, "inference_vram_mb": 1_000}}
-    )
+    store = FakeModelStore({"trellis2": model_row("trellis2", 8_000, 1_000)})
     created_workers: list[ScriptedGPUWorker] = []
 
-    async def factory(model_name: str, *, device_id: str, measurement_callback=None):
+    async def factory(model_name: str, *, device_id: str):
         scripted_worker = ScriptedGPUWorker(
             worker_id=f"gpu-{device_id}",
             device_id=device_id,
             startup_weight_mb=8_000,
             outcomes=outcomes,
-            measurement_callback=measurement_callback,
             model_id=model_name,
             measured_peak_mb=measured_peak_mb,
         )

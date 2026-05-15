@@ -30,6 +30,7 @@ from cubie.artifact import (
 from cubie.artifact.store import ObjectStorageStreamResult
 from cubie.core import ServingConfig
 from cubie.core import hf as hf_helpers
+from cubie.core.observability.metrics import record_vram_observation
 from cubie.model import (
     GenerationResult,
     ModelProviderConfigurationError,
@@ -164,7 +165,11 @@ def make_real_mode_client(
     monkeypatch.setattr(
         runtime_helpers,
         "build_provider",
-        lambda provider_name, provider_mode, model_path, mock_delay_ms=60: MockTrellis2Provider(stage_delay_ms=0),
+        lambda provider_name,
+        provider_mode,
+        model_path,
+        mock_delay_ms=60,
+        manifest=None: MockTrellis2Provider(stage_delay_ms=0),
     )
     config = ServingConfig(
         provider_mode="real",
@@ -1067,102 +1072,23 @@ def test_admin_model_load_endpoint_returns_409_when_no_evict_candidate(
     assert "cannot evict" in response.json()["detail"]
 
 
-def test_admin_create_model_requires_weight_source(tmp_path: Path) -> None:
-    with make_client(tmp_path, admin_token="admin-token") as client:
-        response = client.post(
-            "/api/admin/models",
-            headers=admin_headers(),
-            json={
-                "id": "new-model",
-                "providerType": "trellis2",
-                "displayName": "New Model",
-                "modelPath": "owner/new-model",
-            },
-        )
-
-    assert response.status_code == 422
-    assert response.json()["detail"] == "weightSource must be one of: huggingface, url, local"
-
-
-def test_admin_create_model_accepts_snake_case_provider_type(tmp_path: Path) -> None:
-    local_weights_dir = tmp_path / "snake-provider-local-weights"
-    local_weights_dir.mkdir(parents=True, exist_ok=True)
-    (local_weights_dir / "weights.bin").write_bytes(b"ok")
-
-    with make_client(tmp_path, admin_token="admin-token") as client:
-        response = client.post(
-            "/api/admin/models",
-            headers=admin_headers(),
-            json={
-                "id": "snake-provider-model",
-                "provider_type": "hunyuan3d",
-                "displayName": "Snake Provider Model",
-                "modelPath": str(local_weights_dir),
-                "weightSource": "local",
-            },
-        )
-
-    assert response.status_code == 201
-    payload = response.json()
-    assert payload["id"] == "snake-provider-model"
-    assert payload["provider_type"] == "hunyuan3d"
-    assert payload["download_status"] == "done"
-
-
-def test_admin_create_model_local_weight_source_resolves_synchronously(
-    tmp_path: Path,
-) -> None:
-    local_weights_dir = tmp_path / "local-weights"
-    local_weights_dir.mkdir(parents=True, exist_ok=True)
-    (local_weights_dir / "weights.bin").write_bytes(b"ok")
-
-    with make_client(tmp_path, admin_token="admin-token") as client:
-        response = client.post(
-            "/api/admin/models",
-            headers=admin_headers(),
-            json={
-                "id": "local-model",
-                "providerType": "hunyuan3d",
-                "displayName": "Local Model",
-                "modelPath": str(local_weights_dir),
-                "weightSource": "local",
-            },
-        )
-        models_response = client.get(
-            "/api/admin/models",
-            headers=admin_headers(),
-        )
-
-    assert response.status_code == 201
-    payload = response.json()
-    assert payload["id"] == "local-model"
-    assert payload["weight_source"] == "local"
-    assert payload["download_status"] == "done"
-    assert payload["download_progress"] == 100
-    assert payload["resolved_path"] == str(local_weights_dir.resolve())
-
-    assert models_response.status_code == 200
-    model_ids = {model["id"] for model in models_response.json()["models"]}
-    assert "local-model" in model_ids
-
-
 def test_admin_models_include_pending_query_and_delete_cancels_download_task(
     tmp_path: Path,
 ) -> None:
     started = threading.Event()
     cancelled = threading.Event()
+    local_weights_dir = tmp_path / "pending-manifest-weights"
+    local_weights_dir.mkdir(parents=True, exist_ok=True)
+    (local_weights_dir / "weights.bin").write_bytes(b"ok")
 
     with make_client(tmp_path, admin_token="admin-token") as client:
         container = client.app.state.container
 
         async def blocking_download(
+            manifest,
             model_id: str,
-            provider_type: str,
-            weight_source: str,
-            model_path: str,
-            dep_assignments: dict | None = None,
         ) -> str:
-            del model_id, provider_type, weight_source, model_path
+            del manifest, model_id
             started.set()
             try:
                 while True:
@@ -1171,17 +1097,35 @@ def test_admin_models_include_pending_query_and_delete_cancels_download_task(
                 cancelled.set()
                 raise
 
-        container.weight_manager.download = blocking_download
+        container.weight_manager.download_from_manifest = blocking_download
 
         create_response = client.post(
-            "/api/admin/models",
+            "/api/admin/models/manifest",
             headers=admin_headers(),
             json={
-                "id": "pending-hf",
-                "providerType": "trellis2",
-                "displayName": "Pending HF",
-                "modelPath": "owner/repo",
-                "weightSource": "huggingface",
+                "format": "json",
+                "content": {
+                    "manifest_version": 1,
+                    "id": "pending-manifest",
+                    "provider_type": "hunyuan3d",
+                    "display_name": "Pending Manifest",
+                    "components": [
+                        {
+                            "id": "main_weights",
+                            "source": {
+                                "kind": "local",
+                                "path": str(local_weights_dir),
+                            },
+                            "target": "weights/",
+                        }
+                    ],
+                    "inference": {
+                        "vram_mb": 12000,
+                        "weight_vram_mb": 8000,
+                        "inference_vram_mb": 4000,
+                    },
+                    "dependencies": [],
+                },
             },
         )
         assert create_response.status_code == 201
@@ -1200,11 +1144,11 @@ def test_admin_models_include_pending_query_and_delete_cancels_download_task(
             headers=admin_headers(),
         )
         model_deps_response = client.get(
-            "/api/admin/models/pending-hf/deps",
+            "/api/admin/models/pending-manifest/deps",
             headers=admin_headers(),
         )
         delete_response = client.delete(
-            "/api/admin/models/pending-hf",
+            "/api/admin/models/pending-manifest",
             headers=admin_headers(),
         )
 
@@ -1213,10 +1157,11 @@ def test_admin_models_include_pending_query_and_delete_cancels_download_task(
 
     assert pending_list_response.status_code == 200
     pending_model = next(
-        model for model in pending_list_response.json()["models"] if model["id"] == "pending-hf"
+        model
+        for model in pending_list_response.json()["models"]
+        if model["id"] == "pending-manifest"
     )
     assert pending_model["download_status"] == "downloading"
-    assert pending_model["weight_source"] == "huggingface"
     assert pending_model["deps"] == []
 
     assert deps_response.status_code == 200
@@ -1227,24 +1172,6 @@ def test_admin_models_include_pending_query_and_delete_cancels_download_task(
 
     assert delete_response.status_code == 200
     wait_for_condition(cancelled.is_set, timeout_seconds=2.0)
-
-
-def test_admin_create_model_url_rejects_non_archive_suffix(tmp_path: Path) -> None:
-    with make_client(tmp_path, admin_token="admin-token") as client:
-        response = client.post(
-            "/api/admin/models",
-            headers=admin_headers(),
-            json={
-                "id": "url-model",
-                "providerType": "trellis2",
-                "displayName": "URL Model",
-                "modelPath": "https://example.com/weights.bin",
-                "weightSource": "url",
-            },
-        )
-
-    assert response.status_code == 422
-    assert response.json()["detail"] == "url source only supports .zip and .tar.gz archives"
 
 
 def test_create_task_rejects_disabled_model_from_model_store(tmp_path: Path) -> None:
@@ -4106,6 +4033,7 @@ def test_single_gpu_default_configuration_exposes_slot_metric(tmp_path: Path) ->
         assert create_response.status_code == 201
 
         wait_for_status(client, create_response.json()["taskId"], "succeeded")
+        record_vram_observation("api-metrics-model", "inference", 900, 1000)
         metrics_payload = fetch_metrics_payload(client)
 
     assert "gpu_slot_active" in metrics_payload
@@ -4117,6 +4045,8 @@ def test_single_gpu_default_configuration_exposes_slot_metric(tmp_path: Path) ->
     assert 'vram_acquire_inference_wait_seconds_bucket{device="0",le="0.001"}' in metrics_payload
     assert "vram_evict_total" in metrics_payload
     assert 'vram_evict_total{device="0",result="success"}' in metrics_payload
+    assert "cubie_vram_drift_detected_total" in metrics_payload
+    assert "cubie_vram_observed_mb" in metrics_payload
 
 
 def test_gpu_queued_task_can_be_cancelled_and_repeat_cancel_is_rejected(tmp_path: Path) -> None:
@@ -4586,25 +4516,28 @@ def test_build_provider_uses_trellis2_metadata_only_in_real_mode(
 
     class FakeTrellis2Provider:
         @classmethod
-        def metadata_only(cls, model_path: str):
-            observed["metadata_only_model_path"] = model_path
+        def metadata_only_from_manifest(cls, manifest):
+            observed["metadata_only_manifest"] = manifest
             return {"provider": "trellis2", "mode": "metadata_only"}
 
-        @classmethod
-        def from_pretrained(cls, model_path: str):
-            raise AssertionError(f"from_pretrained should not be called: {model_path}")
-
     monkeypatch.setattr(runtime_helpers, "Trellis2Provider", FakeTrellis2Provider)
+    manifest = runtime_helpers.resolve_runtime_manifest(
+        {},
+        provider_name="trellis2",
+        main_path="microsoft/TRELLIS.2-4B",
+        dep_paths={},
+    )
 
     provider = runtime_helpers.build_provider(
         provider_name="trellis2",
         provider_mode="real",
         model_path="microsoft/TRELLIS.2-4B",
         mock_delay_ms=60,
+        manifest=manifest,
     )
 
     assert provider == {"provider": "trellis2", "mode": "metadata_only"}
-    assert observed["metadata_only_model_path"] == "microsoft/TRELLIS.2-4B"
+    assert observed["metadata_only_manifest"] is manifest
 
 
 def test_real_mode_preflight_requires_provider_mode_real(tmp_path: Path) -> None:
@@ -4877,25 +4810,28 @@ def test_build_provider_uses_hunyuan3d_metadata_only_in_real_mode(
 
     class FakeHunyuan3DProvider:
         @classmethod
-        def metadata_only(cls, model_path: str):
-            observed["metadata_only_model_path"] = model_path
+        def metadata_only_from_manifest(cls, manifest):
+            observed["metadata_only_manifest"] = manifest
             return {"provider": "hunyuan3d", "mode": "metadata_only"}
 
-        @classmethod
-        def from_pretrained(cls, model_path: str):
-            raise AssertionError(f"from_pretrained should not be called: {model_path}")
-
     monkeypatch.setattr(runtime_helpers, "Hunyuan3DProvider", FakeHunyuan3DProvider)
+    manifest = runtime_helpers.resolve_runtime_manifest(
+        {},
+        provider_name="hunyuan3d",
+        main_path="tencent/Hunyuan3D-2",
+        dep_paths={},
+    )
 
     provider = runtime_helpers.build_provider(
         provider_name="hunyuan3d",
         provider_mode="real",
         model_path="tencent/Hunyuan3D-2",
         mock_delay_ms=60,
+        manifest=manifest,
     )
 
     assert provider == {"provider": "hunyuan3d", "mode": "metadata_only"}
-    assert observed["metadata_only_model_path"] == "tencent/Hunyuan3D-2"
+    assert observed["metadata_only_manifest"] is manifest
 
 
 # ---------------------------------------------------------------------------
@@ -6185,25 +6121,28 @@ def test_build_provider_uses_step1x3d_metadata_only_in_real_mode(
 
     class FakeStep1X3DProvider:
         @classmethod
-        def metadata_only(cls, model_path: str):
-            observed["metadata_only_model_path"] = model_path
+        def metadata_only_from_manifest(cls, manifest):
+            observed["metadata_only_manifest"] = manifest
             return {"provider": "step1x3d", "mode": "metadata_only"}
 
-        @classmethod
-        def from_pretrained(cls, model_path: str):
-            raise AssertionError(f"from_pretrained should not be called: {model_path}")
-
     monkeypatch.setattr(runtime_helpers, "Step1X3DProvider", FakeStep1X3DProvider)
+    manifest = runtime_helpers.resolve_runtime_manifest(
+        {},
+        provider_name="step1x3d",
+        main_path="stepfun-ai/Step1X-3D",
+        dep_paths={},
+    )
 
     provider = runtime_helpers.build_provider(
         provider_name="step1x3d",
         provider_mode="real",
         model_path="stepfun-ai/Step1X-3D",
         mock_delay_ms=60,
+        manifest=manifest,
     )
 
     assert provider == {"provider": "step1x3d", "mode": "metadata_only"}
-    assert observed["metadata_only_model_path"] == "stepfun-ai/Step1X-3D"
+    assert observed["metadata_only_manifest"] is manifest
 
 
 @pytest.mark.anyio

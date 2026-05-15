@@ -206,7 +206,7 @@
     },
     "list": {
       "title": "模型列表",
-      "addModel": "添加模型",
+      "uploadManifest": "上传 manifest",
       "columns": {
         "name": "模型名称",
         "runtime": "运行状态",
@@ -230,13 +230,23 @@
       "delete": "删除",
       "deleteConfirmTitle": "确认删除模型",
       "deleteConfirmDescription": "确定要删除「{{name}}」吗？此操作不可撤销。",
+      "deleteConfirmCancel": "取消",
       "deleteConfirmOk": "删除",
       "deleteLastError": "无法删除最后一个就绪模型。"
     },
+    "manifestUpload": {
+      "title": "上传 manifest",
+      "fieldLabel": "YAML manifest",
+      "placeholder": "manifest_version: 1\nid: trellis2-finetune\nprovider_type: trellis2\ndisplay_name: TRELLIS2 fine-tune\nextends: trellis2\ncomponents:\n  - id: main_weights\n    source:\n      kind: hf_repo\n      repo: owner/repo\n    target: weights/",
+      "submit": "上传 manifest",
+      "cancel": "取消",
+      "errorTitle": "Manifest 上传失败",
+      "errorFallback": "Manifest 上传失败。",
+      "success": "Manifest 已上传。"
+    },
     "firstRun": {
       "title": "尚无可用模型",
-      "description": "下载默认模型即可开始生成 3D 资产。",
-      "startDownload": "开始下载",
+      "description": "上传 manifest 添加模型后即可开始生成 3D 资产。",
       "downloading": "正在下载..."
     },
     "runtime": {
@@ -246,86 +256,11 @@
       "error": "异常",
       "unknown": "未知"
     },
-    "addModel": {
-      "title": "添加模型",
-      "fields": {
-        "displayName": "模型名称",
-        "id": "模型 ID",
-        "provider": "模型类型",
-        "minVram": "最低显存 (MB)",
-        "weightSource": "权重来源"
-      },
-      "sources": {
-        "huggingface": "HuggingFace",
-        "local": "本地路径",
-        "url": "下载链接"
-      },
-      "placeholders": {
-        "huggingface": "owner/repo",
-        "local": "/data/models/my-model",
-        "url": "https://example.com/model.tar.gz"
-      },
-      "deps": {
-        "sectionTitle": "依赖模型",
-        "loading": "正在加载依赖列表...",
-        "newInstance": "+ 新建实例",
-        "namePlaceholder": "实例名称",
-        "nameLabel": "名称",
-        "sourceLabel": "来源"
-      },
-      "submit": "添加模型",
-      "submitting": "添加中...",
-      "cancel": "取消",
-      "back": "上一步",
-      "next": "下一步",
-      "startDownload": "开始下载",
-      "steps": {
-        "chooseProvider": "选择模型类型",
-        "configWeights": "配置主模型权重",
-        "configureDeps": "配置依赖权重",
-        "confirm": "确认下载"
-      },
-      "providerCard": {
-        "vram": "需要 {{vram}} 显存",
-        "desc": {
-          "trellis2": "基于结构化 3D 潜空间的高质量生成模型",
-          "hunyuan3d": "腾讯多视图感知 3D 生成，支持高精度纹理",
-          "step1x3d": "阶跃星辰轻量高效 3D 生成模型"
-        }
-      },
-      "step2": {
-        "autoDownloadNote": "主模型权重将在添加后自动开始下载"
-      },
-      "step3": {
-        "autoDownloadNote": "以下依赖权重将随主模型一起自动下载",
-        "reusingExisting": "复用已有实例",
-        "noDownloadNeeded": "所有依赖均复用现有实例，无需下载"
-      },
-      "step4": {
-        "title": "确认以下内容将开始下载",
-        "mainModel": "主模型",
-        "dep": "依赖",
-        "reusingExisting": "复用已有实例：{{name}}"
-      },
-      "errors": {
-        "displayNameRequired": "请输入模型名称。",
-        "idRequired": "模型名称无法自动生成模型 ID，请使用英文或数字名称。",
-        "hfInvalid": "HuggingFace 仓库格式应为 owner/repo。",
-        "localRequired": "请输入本地路径。",
-        "urlInvalid": "URL 须以 http:// 或 https:// 开头。",
-        "depNameRequired": "请输入依赖 {{depType}} 的实例名称。",
-        "depHfInvalid": "依赖 {{depType}} 的 HuggingFace 仓库格式应为 owner/repo。",
-        "depLocalRequired": "请输入依赖 {{depType}} 的本地路径。",
-        "depUrlInvalid": "依赖 {{depType}} 的 URL 须以 http:// 或 https:// 开头。",
-        "depDuplicate": "依赖 {{depType}} 已存在完全相同来源的实例「{{name}}」，请直接选择该实例。"
-      }
-    },
     "pending": {
       "title": "下载中",
       "downloadingWithName": "正在下载 - {{name}}",
       "failedWithName": "下载失败 - {{name}}",
       "cancel": "取消",
-      "retry": "重试",
       "remove": "移除",
       "stage": {
         "mainModel": "主模型",

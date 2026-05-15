@@ -1,0 +1,19 @@
+manifest_version: 1
+id: trellis2-mock
+provider_type: trellis2
+display_name: TRELLIS2 Mock
+version: "2024.10"
+description: TRELLIS2 mock provider manifest with a local stub source
+default_enabled: true
+default_default: true
+components:
+  - id: main_weights
+    source:
+      kind: local
+      path: /tmp/cubie/mock/trellis2
+    target: weights/
+inference:
+  vram_mb: 24000
+  weight_vram_mb: 15000
+  inference_vram_mb: 9000
+dependencies: []

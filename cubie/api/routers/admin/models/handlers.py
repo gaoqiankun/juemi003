@@ -167,8 +167,6 @@ async def handle_update_model(
         "modelPath": "model_path",
         "minVramMb": "min_vram_mb",
         "vramGb": "vram_gb",
-        "weightVramMb": "weight_vram_mb",
-        "inferenceVramMb": "inference_vram_mb",
         "config": "config",
     }
     updates = {}

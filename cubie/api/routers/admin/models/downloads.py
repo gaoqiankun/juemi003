@@ -7,36 +7,30 @@ import structlog
 
 if TYPE_CHECKING:
     from cubie.api.server import AppContainer
+    from cubie.model.manifest import ResolvedManifest
 
 
 _logger = structlog.get_logger(__name__)
 
 
-async def run_model_weight_download(
+async def run_model_manifest_download(
     container: AppContainer,
     *,
     model_id: str,
-    provider_type: str,
-    weight_source: str,
-    model_path: str,
-    dep_assignments: dict[str, dict] | None = None,
+    manifest: ResolvedManifest,
 ) -> None:
     try:
-        await container.weight_manager.download(
+        await container.weight_manager.download_from_manifest(
+            manifest=manifest,
             model_id=model_id,
-            provider_type=provider_type,
-            weight_source=weight_source,
-            model_path=model_path,
-            dep_assignments=dep_assignments,
         )
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         _logger.warning(
-            "model.weight_download_failed",
+            "model.manifest_download_failed",
             model_id=model_id,
-            provider_type=provider_type,
-            weight_source=weight_source,
+            provider_type=manifest.provider_type,
             error=str(exc),
         )
     finally:

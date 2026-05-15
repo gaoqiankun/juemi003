@@ -1,0 +1,20 @@
+manifest_version: 1
+id: hunyuan3d
+provider_type: hunyuan3d
+display_name: HunYuan3D-2
+version: "2.0"
+description: HunYuan3D-2 image-to-3D provider
+default_enabled: false
+default_default: false
+components:
+  - id: main_weights
+    source:
+      kind: hf_repo
+      repo: tencent/Hunyuan3D-2
+      revision: main
+    target: weights/
+inference:
+  vram_mb: 24000
+  weight_vram_mb: 16000
+  inference_vram_mb: 8000
+dependencies: []

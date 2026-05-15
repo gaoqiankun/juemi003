@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from cubie.core import ServingConfig, resolve_device_ids
 from cubie.model.base import ModelProviderConfigurationError
 from cubie.model.dep_paths import resolve_dep_paths
 from cubie.model.dep_store import DepInstanceStore, ModelDepRequirementsStore
 from cubie.model.gpu import GPUSlotScheduler, build_gpu_workers
+from cubie.model.manifest import ResolvedManifest, manifest_from_json
 from cubie.model.providers.hunyuan3d.provider import (
     Hunyuan3DProvider,
     MockHunyuan3DProvider,
+)
+from cubie.model.providers.manifest import (
+    load_builtin_provider_manifest,
+    manifest_with_runtime_paths,
 )
 from cubie.model.providers.step1x3d.provider import (
     MockStep1X3DProvider,
@@ -30,34 +35,59 @@ def build_provider(
     provider_mode: str,
     model_path: str,
     mock_delay_ms: int = 60,
+    manifest: ResolvedManifest | None = None,
 ):
     provider_name = str(provider_name).strip().lower()
     provider_mode = str(provider_mode).strip().lower()
     model_path = str(model_path).strip()
 
-    if provider_name == "trellis2":
-        if provider_mode == "mock":
-            return MockTrellis2Provider(stage_delay_ms=mock_delay_ms)
-        if provider_mode == "real":
-            return Trellis2Provider.metadata_only(model_path)
-    elif provider_name == "hunyuan3d":
-        if provider_mode == "mock":
-            return MockHunyuan3DProvider(stage_delay_ms=mock_delay_ms)
-        if provider_mode == "real":
-            return Hunyuan3DProvider.metadata_only(model_path)
-    elif provider_name == "step1x3d":
-        if provider_mode == "mock":
-            return MockStep1X3DProvider(stage_delay_ms=mock_delay_ms)
-        if provider_mode == "real":
-            return Step1X3DProvider.metadata_only(model_path)
-    else:
+    provider_classes = _provider_classes(provider_name)
+    if provider_classes is None:
         raise ModelProviderConfigurationError(
             f"unsupported MODEL_PROVIDER: {provider_name}"
         )
+    mock_provider_cls, real_provider_cls = provider_classes
 
+    if provider_mode == "mock":
+        return _build_mock_provider(mock_provider_cls, manifest, mock_delay_ms)
+    if provider_mode == "real":
+        return _build_real_provider(real_provider_cls, manifest)
     raise ModelProviderConfigurationError(
         f"unsupported PROVIDER_MODE: {provider_mode}"
     )
+
+
+def _provider_classes(provider_name: str):
+    return {
+        "trellis2": (MockTrellis2Provider, Trellis2Provider),
+        "hunyuan3d": (MockHunyuan3DProvider, Hunyuan3DProvider),
+        "step1x3d": (MockStep1X3DProvider, Step1X3DProvider),
+    }.get(provider_name)
+
+
+def _build_mock_provider(
+    provider_cls,
+    manifest: ResolvedManifest | None,
+    mock_delay_ms: int,
+):
+    if manifest is not None:
+        return provider_cls.from_manifest(
+            manifest,
+            stage_delay_ms=mock_delay_ms,
+        )
+    return provider_cls(stage_delay_ms=mock_delay_ms)
+
+
+def _build_real_provider(
+    provider_cls,
+    manifest: ResolvedManifest | None,
+):
+    if manifest is None:
+        raise ModelProviderConfigurationError(
+            "real provider mode requires a resolved manifest"
+        )
+    return provider_cls.metadata_only_from_manifest(manifest)
+
 
 async def resolve_model_definition_for_runtime(
     model_store: ModelStore,
@@ -74,27 +104,21 @@ async def resolve_model_definition_for_runtime(
         )
     return model_definition
 
-async def build_model_runtime(
-    model_store: ModelStore,
-    config: ServingConfig,
-    model_name: str,
-    device_ids: tuple[str, ...] | None = None,
-    disabled_devices: set[str] | None = None,
-    measurement_callback: Callable[[str, str, int], None] | None = None,
-) -> ModelRuntime:
-    normalized_model_name = str(model_name).strip().lower()
-    model_definition = await resolve_model_definition_for_runtime(
-        model_store,
-        normalized_model_name,
-    )
 
+async def _load_provider_paths_for_runtime(
+    model_definition: dict[str, Any],
+    config: ServingConfig,
+    normalized_model_name: str,
+) -> tuple[str, str, dict[str, str]]:
     provider_name = str(model_definition.get("provider_type") or "").strip().lower()
     if not provider_name:
         raise ModelProviderConfigurationError(
             f"model definition is missing provider_type: {normalized_model_name}"
         )
 
-    download_status = str(model_definition.get("download_status") or "done").strip().lower()
+    download_status = (
+        str(model_definition.get("download_status") or "done").strip().lower()
+    )
     if download_status != "done" and not config.is_mock_provider:
         raise ModelProviderConfigurationError(
             f"model {normalized_model_name} weights are {download_status}; download must complete first"
@@ -132,32 +156,46 @@ async def build_model_runtime(
     finally:
         await dep_instance_store.close()
         await model_dep_store.close()
+    return provider_name, provider_model_path, dep_paths
 
-    provider = await asyncio.to_thread(
-        build_provider,
-        provider_name=provider_name,
-        provider_mode=config.provider_mode,
-        model_path=provider_model_path,
-        mock_delay_ms=config.mock_gpu_stage_delay_ms,
+
+async def build_model_runtime(
+    model_store: ModelStore,
+    config: ServingConfig,
+    model_name: str,
+    device_ids: tuple[str, ...] | None = None,
+    disabled_devices: set[str] | None = None,
+) -> ModelRuntime:
+    normalized_model_name = str(model_name).strip().lower()
+    model_definition = await resolve_model_definition_for_runtime(
+        model_store,
+        normalized_model_name,
     )
-    resolved_device_ids = tuple(device_ids) if device_ids is not None else resolve_device_ids(config)
-    if not resolved_device_ids:
-        resolved_device_ids = ("0",)
-    resolved_device_id_set = set(resolved_device_ids)
-    scheduler_disabled_devices = {
-        device_id
-        for device_id in (disabled_devices or set())
-        if device_id in resolved_device_id_set
-    }
+
+    provider_name, provider_model_path, dep_paths = await _load_provider_paths_for_runtime(
+        model_definition,
+        config,
+        normalized_model_name,
+    )
+    runtime_manifest, provider = await _build_provider_for_runtime(
+        model_definition=model_definition,
+        provider_name=provider_name,
+        config=config,
+        provider_model_path=provider_model_path,
+        dep_paths=dep_paths,
+    )
+    resolved_device_ids, scheduler_disabled_devices = _resolve_runtime_devices(
+        device_ids, disabled_devices, config
+    )
     workers = build_gpu_workers(
         provider=provider,
         provider_mode=config.provider_mode,
         provider_name=provider_name,
         model_path=provider_model_path,
+        manifest=runtime_manifest,
         device_ids=resolved_device_ids,
         dep_paths=dep_paths,
         model_name=normalized_model_name,
-        measurement_callback=measurement_callback,
     )
     return ModelRuntime(
         model_name=normalized_model_name,
@@ -167,4 +205,67 @@ async def build_model_runtime(
             workers,
             disabled_device_ids=scheduler_disabled_devices,
         ),
+    )
+
+
+def _resolve_runtime_devices(
+    device_ids: tuple[str, ...] | None,
+    disabled_devices: set[str] | None,
+    config: ServingConfig,
+) -> tuple[tuple[str, ...], set[str]]:
+    resolved_device_ids = (
+        tuple(device_ids) if device_ids is not None else resolve_device_ids(config)
+    )
+    if not resolved_device_ids:
+        resolved_device_ids = ("0",)
+    resolved_device_id_set = set(resolved_device_ids)
+    scheduler_disabled_devices = {
+        device_id
+        for device_id in (disabled_devices or set())
+        if device_id in resolved_device_id_set
+    }
+    return resolved_device_ids, scheduler_disabled_devices
+
+
+async def _build_provider_for_runtime(
+    *,
+    model_definition: dict[str, Any],
+    provider_name: str,
+    config: ServingConfig,
+    provider_model_path: str,
+    dep_paths: dict[str, str],
+) -> tuple[ResolvedManifest, Any]:
+    runtime_manifest = resolve_runtime_manifest(
+        model_definition,
+        provider_name=provider_name,
+        main_path=provider_model_path,
+        dep_paths=dep_paths,
+    )
+    provider = await asyncio.to_thread(
+        build_provider,
+        provider_name=provider_name,
+        provider_mode=config.provider_mode,
+        model_path=provider_model_path,
+        mock_delay_ms=config.mock_gpu_stage_delay_ms,
+        manifest=runtime_manifest,
+    )
+    return runtime_manifest, provider
+
+
+def resolve_runtime_manifest(
+    model_definition: dict[str, Any],
+    *,
+    provider_name: str,
+    main_path: str,
+    dep_paths: dict[str, str],
+) -> ResolvedManifest:
+    raw_manifest_json = model_definition.get("manifest_json")
+    if raw_manifest_json:
+        manifest = manifest_from_json(raw_manifest_json)
+    else:
+        manifest = load_builtin_provider_manifest(provider_name)
+    return manifest_with_runtime_paths(
+        manifest,
+        main_path=main_path,
+        dep_paths=dep_paths,
     )

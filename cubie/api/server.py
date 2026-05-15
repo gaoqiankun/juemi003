@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import httpx
-import structlog
 from fastapi import FastAPI, HTTPException, Request, status
 
 from cubie.api.app_components import build_app_components
@@ -24,7 +23,6 @@ from cubie.model import ModelStore, build_model_runtime
 from cubie.stage import PreviewRendererServiceProtocol
 from cubie.vram import (
     clamp_inference_estimate_mb,  # noqa: F401 — re-exported for tests
-    normalize_vram_mb,
 )
 
 if TYPE_CHECKING:
@@ -40,13 +38,6 @@ if TYPE_CHECKING:
     from cubie.settings.store import SettingsStore
     from cubie.task import AsyncGen3DEngine, PipelineCoordinator, TaskStore
     from cubie.vram import VRAMAllocator
-
-_logger = structlog.get_logger(__name__)
-_VRAM_ESTIMATE_FIELDS = frozenset({"weight_vram_mb", "inference_vram_mb"})
-_VRAM_ESTIMATE_THRESHOLD_RATIO = 0.15
-_VRAM_ESTIMATE_MIN_DELTA_MB = 1024
-_VRAM_ESTIMATE_EMA_OLD_WEIGHT = 0.7
-_VRAM_ESTIMATE_EMA_NEW_WEIGHT = 0.3
 
 
 @dataclass(slots=True)
@@ -70,128 +61,6 @@ class AppContainer:
     model_scheduler: ModelScheduler
     weight_manager: WeightManager
     model_download_tasks: dict[str, asyncio.Task[None]]
-
-
-@dataclass(slots=True, frozen=True)
-class VramEstimateDecision:
-    model_id: str
-    field_name: str
-    measured_mb: int
-    stored_mb: int | None
-    new_mb: int
-    should_update: bool
-
-
-def update_vram_estimate(
-    model_id: str,
-    field_name: str,
-    measured_mb: int,
-    *,
-    stored_mb: int | None,
-) -> VramEstimateDecision:
-    normalized_model_id = str(model_id).strip().lower()
-    normalized_field = str(field_name).strip()
-    if normalized_field not in _VRAM_ESTIMATE_FIELDS:
-        raise ValueError(f"unsupported VRAM estimate field: {field_name}")
-    normalized_measured_mb = max(int(measured_mb), 0)
-    normalized_stored_mb = (
-        max(int(stored_mb), 0)
-        if stored_mb is not None
-        else None
-    )
-    if normalized_stored_mb is None:
-        return VramEstimateDecision(
-            model_id=normalized_model_id,
-            field_name=normalized_field,
-            measured_mb=normalized_measured_mb,
-            stored_mb=None,
-            new_mb=normalized_measured_mb,
-            should_update=True,
-        )
-    if normalized_field == "weight_vram_mb":
-        should_update = normalized_measured_mb != normalized_stored_mb
-        return VramEstimateDecision(
-            model_id=normalized_model_id,
-            field_name=normalized_field,
-            measured_mb=normalized_measured_mb,
-            stored_mb=normalized_stored_mb,
-            new_mb=normalized_measured_mb,
-            should_update=should_update,
-        )
-    threshold_mb = max(
-        normalized_stored_mb * _VRAM_ESTIMATE_THRESHOLD_RATIO,
-        _VRAM_ESTIMATE_MIN_DELTA_MB,
-    )
-    should_update = abs(normalized_measured_mb - normalized_stored_mb) > threshold_mb
-    new_mb = int(
-        round(
-            (_VRAM_ESTIMATE_EMA_OLD_WEIGHT * normalized_stored_mb)
-            + (_VRAM_ESTIMATE_EMA_NEW_WEIGHT * normalized_measured_mb)
-        )
-    )
-    return VramEstimateDecision(
-        model_id=normalized_model_id,
-        field_name=normalized_field,
-        measured_mb=normalized_measured_mb,
-        stored_mb=normalized_stored_mb,
-        new_mb=new_mb,
-        should_update=should_update,
-    )
-
-
-async def persist_vram_estimate_measurement(
-    model_store: ModelStore,
-    *,
-    model_id: str,
-    field_name: str,
-    measured_mb: int,
-    device_id: str | None,
-) -> VramEstimateDecision | None:
-    normalized_model_id = str(model_id).strip().lower()
-    model_definition = await model_store.get_model(normalized_model_id)
-    if model_definition is None:
-        _logger.warning(
-            "vram_measure.model_not_found",
-            model_name=normalized_model_id,
-            device_id=device_id,
-            field=field_name,
-            measured_mb=measured_mb,
-        )
-        return None
-    stored_mb = normalize_vram_mb(model_definition.get(field_name))
-    decision = update_vram_estimate(
-        normalized_model_id,
-        field_name,
-        measured_mb,
-        stored_mb=stored_mb,
-    )
-    action = "update" if decision.should_update else "stable"
-    if decision.should_update:
-        await model_store.update_model(
-            normalized_model_id,
-            **{field_name: decision.new_mb},
-        )
-    measure_prefix = (
-        "weight_measure"
-        if field_name == "weight_vram_mb"
-        else "inference_measure"
-    )
-    event_name = (
-        f"{measure_prefix}.updated"
-        if action == "update"
-        else f"{measure_prefix}.stable"
-    )
-    _logger.info(
-        event_name,
-        model_name=normalized_model_id,
-        device_id=device_id,
-        field=field_name,
-        measured_mb=decision.measured_mb,
-        stored_mb=decision.stored_mb,
-        new_mb=decision.new_mb,
-        action=action,
-    )
-    return decision
 
 
 def create_app(

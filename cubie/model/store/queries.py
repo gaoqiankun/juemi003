@@ -106,7 +106,7 @@ class QueriesMixin:
         async with db.execute(
             """
             SELECT resolved_path FROM model_definitions
-            WHERE weight_source != 'local' AND resolved_path IS NOT NULL
+            WHERE resolved_path IS NOT NULL
             """
         ) as cursor:
             rows = await cursor.fetchall()

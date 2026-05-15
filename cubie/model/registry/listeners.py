@@ -14,10 +14,6 @@ class ListenersMixin:
     def add_model_unloaded_listener(self, listener: ModelUnloadedListener) -> None:
         self._model_unloaded_listeners.append(listener)
 
-    def add_weight_measured_listener(self, listener) -> None:
-        # Deprecated: kept as no-op compatibility API.
-        _ = listener
-
     async def notify_model_loaded(self, model_name: str) -> None:
         for listener in self._model_loaded_listeners:
             try:

@@ -5,6 +5,11 @@ from typing import TYPE_CHECKING
 
 import aiosqlite
 
+from cubie.model.manifest import (
+    legacy_model_row_to_manifest_json,
+    update_manifest_inference_hint,
+)
+from cubie.model.providers.manifest import provider_manifest_json_for_row
 from cubie.model.store.normalize import (
     normalize_download_progress,
     normalize_download_speed_bps,
@@ -12,7 +17,6 @@ from cubie.model.store.normalize import (
     normalize_optional_text,
     normalize_optional_vram_mb,
     normalize_vram_gb,
-    normalize_weight_source,
     utcnow_iso,
 )
 
@@ -28,11 +32,68 @@ _UPDATABLE_FIELDS = frozenset(
         "model_path",
         "min_vram_mb",
         "vram_gb",
-        "weight_vram_mb",
-        "inference_vram_mb",
         "config",
     }
 )
+
+_CREATE_MODEL_SQL = """
+INSERT INTO model_definitions
+    (id, provider_type, display_name, model_path,
+     download_status, download_progress, download_speed_bps, download_error,
+     resolved_path, is_enabled, is_default, min_vram_mb, vram_gb,
+     manifest_json, config_json, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?)
+"""
+
+
+def _create_model_insert_params(
+    *,
+    id: str,
+    provider_type: str,
+    display_name: str,
+    model_path: str,
+    download_status: str,
+    download_progress: int,
+    download_speed_bps: int,
+    download_error: str | None,
+    resolved_path: str | None,
+    min_vram_mb: int,
+    vram_gb: float | None,
+    config: dict | None,
+    now: str,
+) -> tuple[object, ...]:
+    normalized_vram_gb = normalize_vram_gb(vram_gb)
+    manifest_row = {
+        "id": id,
+        "provider_type": provider_type,
+        "display_name": display_name,
+        "model_path": model_path,
+        "is_enabled": 1,
+        "is_default": 0,
+        "min_vram_mb": min_vram_mb,
+        "vram_gb": normalized_vram_gb,
+    }
+    manifest_json = (
+        provider_manifest_json_for_row(manifest_row)
+        or legacy_model_row_to_manifest_json(manifest_row)
+    )
+    return (
+        id,
+        provider_type,
+        display_name,
+        model_path,
+        normalize_download_status(download_status),
+        normalize_download_progress(download_progress),
+        normalize_download_speed_bps(download_speed_bps),
+        normalize_optional_text(download_error),
+        normalize_optional_text(resolved_path),
+        min_vram_mb,
+        normalized_vram_gb,
+        manifest_json,
+        json.dumps(config or {}),
+        now,
+        now,
+    )
 
 
 class MutationsMixin:
@@ -46,7 +107,6 @@ class MutationsMixin:
         provider_type: str,
         display_name: str,
         model_path: str,
-        weight_source: str = "huggingface",
         download_status: str = "done",
         download_progress: int = 100,
         download_speed_bps: int = 0,
@@ -54,55 +114,28 @@ class MutationsMixin:
         resolved_path: str | None = None,
         min_vram_mb: int = 24000,
         vram_gb: float | None = None,
-        weight_vram_mb: int | None = None,
-        inference_vram_mb: int | None = None,
         config: dict | None = None,
     ) -> dict:
         db = self._store.require_db()
         now = utcnow_iso()
-        config_json = json.dumps(config or {})
-        normalized_vram_gb = normalize_vram_gb(vram_gb)
-        normalized_weight_vram_mb = normalize_optional_vram_mb(weight_vram_mb)
-        normalized_inference_vram_mb = normalize_optional_vram_mb(inference_vram_mb)
-        normalized_weight_source = normalize_weight_source(weight_source)
-        normalized_download_status = normalize_download_status(download_status)
-        normalized_download_progress = normalize_download_progress(download_progress)
-        normalized_download_speed_bps = normalize_download_speed_bps(download_speed_bps)
-        normalized_download_error = normalize_optional_text(download_error)
-        normalized_resolved_path = normalize_optional_text(resolved_path)
+        params = _create_model_insert_params(
+            id=id,
+            provider_type=provider_type,
+            display_name=display_name,
+            model_path=model_path,
+            download_status=download_status,
+            download_progress=download_progress,
+            download_speed_bps=download_speed_bps,
+            download_error=download_error,
+            resolved_path=resolved_path,
+            min_vram_mb=min_vram_mb,
+            vram_gb=vram_gb,
+            config=config,
+            now=now,
+        )
         async with self._store._lock:
             try:
-                await db.execute(
-                    """
-                    INSERT INTO model_definitions
-                        (id, provider_type, display_name, model_path,
-                         weight_source, download_status, download_progress,
-                         download_speed_bps, download_error, resolved_path,
-                         is_enabled, is_default, min_vram_mb, vram_gb,
-                         weight_vram_mb, inference_vram_mb, config_json,
-                         created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        id,
-                        provider_type,
-                        display_name,
-                        model_path,
-                        normalized_weight_source,
-                        normalized_download_status,
-                        normalized_download_progress,
-                        normalized_download_speed_bps,
-                        normalized_download_error,
-                        normalized_resolved_path,
-                        min_vram_mb,
-                        normalized_vram_gb,
-                        normalized_weight_vram_mb,
-                        normalized_inference_vram_mb,
-                        config_json,
-                        now,
-                        now,
-                    ),
-                )
+                await db.execute(_CREATE_MODEL_SQL, params)
             except aiosqlite.IntegrityError:
                 raise ValueError(f"model with id '{id}' already exists")
             await db.commit()
@@ -131,9 +164,6 @@ class MutationsMixin:
                 elif key == "vram_gb":
                     set_clauses.append("vram_gb = ?")
                     params.append(normalize_vram_gb(value))
-                elif key in {"weight_vram_mb", "inference_vram_mb"}:
-                    set_clauses.append(f"{key} = ?")
-                    params.append(normalize_optional_vram_mb(value))
                 elif key in ("is_enabled", "is_default"):
                     set_clauses.append(f"{key} = ?")
                     params.append(1 if value else 0)
@@ -148,6 +178,41 @@ class MutationsMixin:
             async with db.execute(
                 f"UPDATE model_definitions SET {', '.join(set_clauses)} WHERE id = ?",
                 params,
+            ) as cursor:
+                was_updated = cursor.rowcount > 0
+            if not was_updated:
+                await db.rollback()
+                return None
+            await db.commit()
+        return await self._store.get_model(model_id)
+
+    async def update_vram_hint(
+        self,
+        model_id: str,
+        field_name: str,
+        value: object,
+    ) -> dict | None:
+        db = self._store.require_db()
+        async with self._store._lock:
+            async with db.execute(
+                "SELECT manifest_json FROM model_definitions WHERE id = ?",
+                (model_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is None:
+                return None
+            manifest_json = update_manifest_inference_hint(
+                row["manifest_json"],
+                field_name,
+                normalize_optional_vram_mb(value),
+            )
+            async with db.execute(
+                """
+                UPDATE model_definitions
+                SET manifest_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (manifest_json, utcnow_iso(), model_id),
             ) as cursor:
                 was_updated = cursor.rowcount > 0
             if not was_updated:

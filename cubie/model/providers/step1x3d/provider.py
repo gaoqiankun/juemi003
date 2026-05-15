@@ -18,6 +18,12 @@ from cubie.model.base import (
     ProviderDependency,
     StageProgress,
 )
+from cubie.model.manifest import ResolvedManifest
+from cubie.model.providers.manifest import (
+    assert_declared_components_available,
+    dependency_local_paths,
+    require_component_local_path,
+)
 
 # ---------------------------------------------------------------------------
 # Mock provider
@@ -35,14 +41,18 @@ class MockStep1X3DProvider:
         self._stage_delay_seconds = max(stage_delay_ms, 0) / 1000
 
     @classmethod
-    def from_pretrained(
+    def declared_components(cls) -> frozenset[str]:
+        return frozenset({"main_weights"})
+
+    @classmethod
+    def from_manifest(
         cls,
-        model_path: str,
-        dep_paths: dict[str, str] | None = None,
+        manifest: ResolvedManifest,
+        *,
+        stage_delay_ms: int = 60,
     ) -> "MockStep1X3DProvider":
-        _ = model_path
-        _ = dep_paths
-        return cls()
+        assert_declared_components_available(cls, manifest)
+        return cls(stage_delay_ms=stage_delay_ms)
 
     def estimate_weight_vram_mb(self, options: dict[str, Any]) -> int:
         _ = options
@@ -167,11 +177,21 @@ class Step1X3DProvider:
         ]
 
     @classmethod
-    def from_pretrained(
-        cls,
-        model_path: str,
-        dep_paths: dict[str, str],
-    ) -> "Step1X3DProvider":
+    def declared_components(cls) -> frozenset[str]:
+        return frozenset(
+            {
+                "main_weights",
+                "sdxl-base-1.0",
+                "sdxl-vae-fp16",
+                "birefnet",
+            }
+        )
+
+    @classmethod
+    def from_manifest(cls, manifest: ResolvedManifest) -> "Step1X3DProvider":
+        assert_declared_components_available(cls, manifest)
+        model_path = require_component_local_path(manifest, "main_weights")
+        dep_paths = dependency_local_paths(manifest, cls.dependencies())
         resolved_dep_paths = cls.resolve_required_dep_paths(dep_paths)
         report, geometry_pipeline, texture_pipeline = cls.inspect_runtime_full(
             model_path,
@@ -189,11 +209,17 @@ class Step1X3DProvider:
         )
 
     @classmethod
+    def metadata_only_from_manifest(
+        cls,
+        manifest: ResolvedManifest,
+    ) -> "Step1X3DProvider":
+        assert_declared_components_available(cls, manifest)
+        return cls.metadata_only(require_component_local_path(manifest, "main_weights"))
+
+    @classmethod
     def metadata_only(cls, model_path: str) -> "Step1X3DProvider":
-        if not model_path:
-            raise ModelProviderConfigurationError(
-                "MODEL_PATH is required for real provider mode"
-            )
+        if not str(model_path).strip():
+            raise ModelProviderConfigurationError("Step1X-3D model_path is required")
         _, model_reference = cls.resolve_model_reference(model_path)
         return cls(
             geometry_pipeline=None,

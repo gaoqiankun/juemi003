@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from cubie.api.helpers.auth import build_require_admin_token
 
-from .create import handle_create_model
 from .handlers import (
     handle_delete_model,
     handle_get_model,
@@ -16,6 +15,10 @@ from .handlers import (
     handle_load_model,
     handle_unload_model,
     handle_update_model,
+)
+from .manifest_upload import (
+    handle_create_model_from_manifest,
+    handle_get_provider_manifest,
 )
 
 if TYPE_CHECKING:
@@ -78,14 +81,14 @@ def build_admin_models_router(container: AppContainer) -> APIRouter:
 
     @router.post(
         "/api/admin/models",
-        status_code=status.HTTP_201_CREATED,
+        include_in_schema=False,
         dependencies=[Depends(require_admin_token)],
     )
-    async def create_model(payload: dict[str, Any]) -> dict:
-        return await handle_create_model(
-            container,
-            payload=payload,
-        )
+    async def legacy_create_model_removed(payload: dict[str, Any]) -> None:
+        del payload
+        raise HTTPException(status_code=404, detail="model create endpoint removed")
+
+    register_manifest_routes(router, container, require_admin_token)
 
     @router.get(
         "/api/admin/models/{model_id}",
@@ -119,3 +122,29 @@ def build_admin_models_router(container: AppContainer) -> APIRouter:
         )
 
     return router
+
+
+def register_manifest_routes(
+    router: APIRouter,
+    container: AppContainer,
+    require_admin_token,
+) -> None:
+    @router.get(
+        "/api/admin/providers/{provider_type}/manifest",
+        dependencies=[Depends(require_admin_token)],
+    )
+    async def get_provider_manifest(provider_type: str) -> dict:
+        return await handle_get_provider_manifest(
+            provider_type=provider_type,
+        )
+
+    @router.post(
+        "/api/admin/models/manifest",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_admin_token)],
+    )
+    async def create_model_from_manifest(payload: dict[str, Any]) -> dict:
+        return await handle_create_model_from_manifest(
+            container,
+            payload=payload,
+        )
