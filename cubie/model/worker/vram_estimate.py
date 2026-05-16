@@ -67,10 +67,16 @@ class VRAMEstimateMixin:
         )
 
     def resolve_oom_bump_target_mb(self) -> int:
-        return max(int(round(self.inference_vram_mb * 1.5)), 1)
+        current_mb = getattr(self, "_inference_vram_hint_mb", None)
+        if current_mb is None:
+            current_mb = self.inference_vram_mb
+        return max(int(round(current_mb * 1.5)), 1)
 
-    async def apply_oom_bump_target_mb(self, target_mb: int) -> None:
-        _ = target_mb
+    def apply_oom_bump_target_mb(self, target_mb: int) -> None:
+        normalized_target = normalize_optional_vram_mb(target_mb)
+        if normalized_target is None:
+            return
+        self._inference_vram_hint_mb = max(normalized_target, 1)
 
     def release_weight_allocation(self) -> None:
         if self._weight_allocation is not None:

@@ -162,19 +162,33 @@ def _install_fake_torch(fake_cuda: _FakeCuda) -> types.ModuleType:
     return fake_torch
 
 
-async def _run_repro() -> tuple[_ListLogger, _ListLogger, _Step1ProviderGPUWorker, TaskStatus]:
+async def _run_repro() -> tuple[
+    _ListLogger,
+    _ListLogger,
+    _Step1ProviderGPUWorker,
+    ModelWorker,
+    _Step1ProviderGPUWorker,
+    TaskStatus,
+]:
     allocator = TrackingVRAMAllocator(device_totals_mb={"0": 24_000})
-    store = FakeModelStore({"step1x3d": model_row("step1x3d", 8_000, 1_000)})
-    created_workers: list[_Step1ProviderGPUWorker] = []
+    store = FakeModelStore(
+        {
+            "step1x3d": model_row("step1x3d", 8_000, 1_000),
+            "trellis2": model_row("trellis2", 8_000, 1_000),
+        }
+    )
+    created_workers: dict[str, _Step1ProviderGPUWorker] = {}
 
     async def factory(model_name: str, *, device_id: str) -> ModelRuntime:
         gpu_worker = _Step1ProviderGPUWorker(
             worker_id=f"gpu-{device_id}",
             device_id=device_id,
         )
-        created_workers.append(gpu_worker)
+        created_workers[model_name] = gpu_worker
         return _runtime_with_worker(model_name, gpu_worker)
 
+    peer_worker = ModelWorker("trellis2", allocator, factory, store)
+    await peer_worker.load()
     worker = ModelWorker("step1x3d", allocator, factory, store)
     await worker.load()
     worker_logger = _ListLogger()
@@ -191,7 +205,14 @@ async def _run_repro() -> tuple[_ListLogger, _ListLogger, _Step1ProviderGPUWorke
 
     result = await pipeline.run_sequence(build_sequence("step1x3d"))
 
-    return pipeline_logger, worker_logger, created_workers[0], result.status
+    return (
+        pipeline_logger,
+        worker_logger,
+        created_workers["step1x3d"],
+        peer_worker,
+        created_workers["trellis2"],
+        result.status,
+    )
 
 
 def run_repro_once() -> dict[str, object]:
@@ -202,7 +223,14 @@ def run_repro_once() -> dict[str, object]:
     _install_fake_torch(fake_cuda)
     os.environ["CUBIE_FAKE_OOM"] = "shape"
     try:
-        pipeline_logger, worker_logger, gpu_worker, status = asyncio.run(_run_repro())
+        (
+            pipeline_logger,
+            worker_logger,
+            gpu_worker,
+            peer_worker,
+            peer_gpu_worker,
+            status,
+        ) = asyncio.run(_run_repro())
     finally:
         if had_torch:
             sys.modules["torch"] = old_torch
@@ -223,10 +251,18 @@ def run_repro_once() -> dict[str, object]:
         for _, event, fields in worker_logger.records
         if event == "model_worker.run_batch.cuda_memory"
     ]
+    evicted_peer_records = [
+        fields
+        for _, event, fields in pipeline_logger.records
+        if event == "oom_retry.evicted_peers"
+    ]
     return {
         "status": status.value,
         "gpu_worker_run_calls": gpu_worker.run_calls,
         "empty_cache_calls": fake_cuda.empty_cache_calls,
+        "peer_weight_allocated": peer_worker.weight_allocated,
+        "peer_gpu_worker_stop_calls": peer_gpu_worker.stop_calls,
+        "evicted_peer_records": evicted_peer_records,
         "oom_retry_checkpoints": oom_records,
         "worker_run_batch_checkpoints": worker_records,
     }
@@ -240,6 +276,11 @@ def test_step1x3d_fake_oom_repro_collects_retry_memory_data() -> None:
     assert data["status"] == TaskStatus.SUCCEEDED.value
     assert data["gpu_worker_run_calls"] == 2
     assert data["empty_cache_calls"] >= 1
+    assert data["peer_weight_allocated"] is False
+    assert data["peer_gpu_worker_stop_calls"] == 1
+    assert data["evicted_peer_records"] == [
+        {"evicted": ["trellis2"], "requester": "step1x3d"}
+    ]
     assert [record["checkpoint"] for record in oom_records] == [
         "caught",
         "after_empty_cache",

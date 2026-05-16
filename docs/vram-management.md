@@ -231,7 +231,7 @@ async with allocator.reserve_for_task(
             device_id=lease.allocation.device_id,
             requester_model_id=sequence.model,
         )
-        await worker.apply_oom_bump_target_mb(bump)
+        worker.apply_oom_bump_target_mb(bump)
         await lease.bump_and_retry_once(bump)
         await gpu_stage.run_inference_only(sequence)
     await export_stage.run(sequence)            # .cpu() 转换在这里
@@ -250,7 +250,7 @@ class ModelWorker:
     # 新增 / 公开
     def estimate_inference_mb(self, options) -> int: ...
     def resolve_oom_bump_target_mb(self) -> int: ...
-    async def apply_oom_bump_target_mb(self, target_mb) -> None: ...
+    def apply_oom_bump_target_mb(self, target_mb) -> None: ...
     async def apply_successful_inference_measurement(self) -> None: ...
 
     # 删除

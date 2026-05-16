@@ -4,7 +4,11 @@ import logging
 
 from prometheus_client.parser import text_string_to_metric_families
 
-from cubie.core.observability.metrics import record_vram_observation, render_metrics
+from cubie.core.observability.metrics import (
+    increment_oom_retry_total,
+    record_vram_observation,
+    render_metrics,
+)
 
 
 def _sample_value(
@@ -55,3 +59,30 @@ def test_record_vram_observation_normalizes_model_kind_and_peak() -> None:
     labels = {"model": "mixedcasemodel", "kind": "inference"}
     assert _sample_value(payload, "cubie_vram_observed_mb", labels) == 0.0
     assert _sample_value(payload, "cubie_vram_drift_detected_total", labels) is None
+
+
+def test_increment_oom_retry_total_counts_all_outcomes() -> None:
+    before_payload = render_metrics(ready=True)
+    before = {
+        outcome: _sample_value(
+            before_payload,
+            "cubie_oom_retry_total",
+            {"outcome": outcome},
+        )
+        or 0.0
+        for outcome in ("success", "fail", "no_peer")
+    }
+
+    for outcome in before:
+        increment_oom_retry_total(outcome=outcome)
+
+    after_payload = render_metrics(ready=True)
+    for outcome, before_value in before.items():
+        assert (
+            _sample_value(
+                after_payload,
+                "cubie_oom_retry_total",
+                {"outcome": outcome},
+            )
+            == before_value + 1.0
+        )

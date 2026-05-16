@@ -34,7 +34,7 @@ Branch: dev
 - [x] **M1** — 诊断与数据采集(A/C 结论待 deploy GPU 复跑)
 - [x] **M2** — 设计文档对齐
 - [x] **M3.1** — 状态机 retry 语义
-- [ ] **M3.2** — 运行时 OOM 触发显式驱逐
+- [x] **M3.2** — 运行时 OOM 触发显式驱逐
 - [ ] **M3.3** — Provider 漏引用清理(M1 确认后)
 - [ ] **M4** — 集成测试
 - [ ] **M5** — 部署 + 灰度验证
@@ -240,6 +240,36 @@ OOM 捕获后在 bump 之前显式调用 allocator 驱逐同卡 idle peer。**�
 - `cubie/core/observability/metrics.py`
 - `tests/vram/test_vram_allocator_eviction.py`(扩展)
 - `tests/task/test_pipeline_gpu_retry.py`(扩展)
+
+### M3.2 Outcome (2026-05-16)
+
+**Done**:
+- `cubie/vram/allocator/eviction.py::EvictionMixin.evict_idle_peers_on(*, device_id, requester_model_id)` 公开方法:在 `self._lock` 内通过 `idle_candidates_on` 取同卡 idle peer(排除 requester / inference_busy / 正在 evict 的 worker,按 last_used_tick LRU 排序),循环 `evict_worker`,返回成功驱逐的 model_id 列表;无 peer 返回空列表。
+- `cubie/task/pipeline/gpu_stage.py` 占位注释换成真实 D-VRAM-1 顺序:resolve_oom_bump_target_mb → empty_cuda_cache → evict_idle_peers_on(发 `oom_retry.evicted_peers` 日志)→ no_peer 时 inc `cubie_oom_retry_total{outcome=no_peer}` 并**继续**降级 bump → apply_oom_bump_target_mb(进程内 hint)→ bump_and_retry_once → apply_inference_allocation → 重试 `run_inference_only` 一次;成功 inc success,失败 inc fail 后重抛。Retry 边界仍只覆盖 `run_inference_only`,M3.1 边界未破。
+- `cubie/core/observability/metrics.py` 新增 `cubie_oom_retry_total{outcome=success|fail|no_peer}` counter,三 label 预初始化让 `/metrics` 端点开箱可见。
+- `cubie/model/worker/vram_estimate.py::ModelWorker.apply_oom_bump_target_mb(target_mb) -> None`:同步方法,只设 `self._inference_vram_hint_mb`,**不写 DB / manifest**;`resolve_oom_bump_target_mb` 优先读 hint 字段,fallback `inference_vram_mb`,然后 *1.5 — 同进程内连续 OOM 累乘,不会"忘记"。
+- 文档对齐 quickfix:`docs/vram-management.md` 把 `apply_oom_bump_target_mb` 示例的 `await` + `async def` 改成同步形式(M2 设计当时过度仪式化,实现选择 sync 更合理)。
+- 新增/扩展测试 6 个:`tests/vram/test_vram_allocator_eviction.py` 新建,`tests/task/test_pipeline_gpu_retry.py` / `tests/integration/test_oom_repro.py` / `tests/model/test_model_worker.py` / `tests/vram/test_vram_observation_metrics.py` / `tests/api/test_api.py` 扩展覆盖 evict 顺序、no_peer/fail/success metric、/metrics 端点暴露、worker hint 行为、同卡 idle peer 被驱逐的端到端 repro。
+
+**Acceptance**:
+- AC3.2.1 PASS — repro 同卡先加载 trellis2 + step1x3d,step1x3d 触发 fake OOM,trellis2 被驱逐,retry 成功。
+- AC3.2.2 PASS — 测试断言 `evict_idle_peers_on` 调用一次且顺序在 `bump_and_retry_once` 之前;retry 边界仍 inference-only。
+- AC3.2.3 PASS — `cubie_oom_retry_total` 在 `/metrics` 端点暴露;success / fail / no_peer 三 outcome 均有测试覆盖产生。
+- AC3.2.4 PASS — `uv run python -m pytest tests -q` → **310 passed**(baseline 304 → +6);`uv run ruff check .` → 0 issue。plan AC4.2 累计 +9 已超 +6。
+
+**Cross-module behavior(.ai/decisions.md 已留痕 D-VRAM-1 顺序)**:
+- 运行时 OOM 现在主动驱逐同卡 idle peer model worker 再 bump lease,prod 日志通过 `oom_retry.evicted_peers` 字段可观察。
+- `cubie_oom_retry_total{outcome=...}` 在 `/metrics` 端点出现,success/fail/no_peer 三种 outcome 都可生产;`no_peer` 后如果 retry 仍成功会同时记 no_peer + success(no_peer 是观察信号,不是终态)。
+- `ModelWorker._inference_vram_hint_mb` 是进程内 hint 字段:`apply_oom_bump_target_mb` 设值后,同进程后续 `estimate_inference_mb()` / `resolve_oom_bump_target_mb()` 调用反映 bump 值;**不**写 DB / manifest,worker 进程重启即丢。
+
+**Friction(已 surface 到 `.ai/friction-log.md` 待 Orchestrator 落档)**:
+- plan Files 段把 `tests/vram/test_vram_allocator_eviction.py` 写作「扩展」,但该文件不存在;Worker 新建该 plan-named 文件,放新 allocator 驱逐测试。
+- AC3.2.1 要扩 `tests/integration/test_oom_repro.py`,但该文件未列在 M3.2 Files;Worker 当作必要的测试扩展,把改动限制在 repro setup / 断言,合理。
+- M2 设计文档把 `apply_oom_bump_target_mb` 写成 `async def`,实现选择 sync(只设字段无 I/O)。Worker 守 scope 不改 doc;Orchestrator 在 commit 前用 quickfix 改 docs/vram-management.md 两行对齐。
+
+**遗留(进入 M3.3 / M4 前注意)**:
+- M3.3 仍按 M1 条件触发原则等待 deploy GPU 上的 A/C 结论 — 本机 fake 数据无法判定 provider 漏引用必要性。
+- M4 集成测试可以直接基于 M3.2 已覆盖的 success/fail/no_peer 测试扩展;plan AC4.2 累加 +6 已达成 (310 - 301 = +9)。
 
 ---
 

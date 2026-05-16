@@ -3,6 +3,7 @@ from __future__ import annotations
 import traceback
 from typing import Awaitable, Callable
 
+from cubie.core.observability.metrics import increment_oom_retry_total
 from cubie.model.worker import ModelWorker, log_cuda_memory_snapshot
 from cubie.stage import BaseStage
 from cubie.task import RequestSequence, TaskStatus
@@ -129,18 +130,37 @@ class GPUStageMixin:
             model_id=sequence.model,
             device_id=lease.allocation.device_id,
         )
-        # M3.2: insert evict_idle_peers_on(...) here.
-        # M3.2: insert apply_oom_bump_target_mb(...) here.
-        await lease.bump_and_retry_once(bump_target_mb)
-        await model_worker.apply_inference_allocation(lease.allocation)
-        log_cuda_memory_snapshot(
-            self._logger,
-            "oom_retry.cuda_memory",
-            checkpoint="before_retry",
-            model_id=sequence.model,
-            device_id=lease.allocation.device_id,
+        device_id = lease.allocation.device_id
+        evicted = await self._inference_allocator.evict_idle_peers_on(
+            device_id=device_id,
+            requester_model_id=sequence.model,
         )
-        return await run_inference()
+        self._logger.warning(
+            "oom_retry.evicted_peers",
+            evicted=evicted,
+            requester=sequence.model,
+        )
+        if not evicted:
+            increment_oom_retry_total(outcome="no_peer")
+        model_worker.apply_oom_bump_target_mb(bump_target_mb)
+
+        try:
+            await lease.bump_and_retry_once(bump_target_mb)
+            await model_worker.apply_inference_allocation(lease.allocation)
+            log_cuda_memory_snapshot(
+                self._logger,
+                "oom_retry.cuda_memory",
+                checkpoint="before_retry",
+                model_id=sequence.model,
+                device_id=lease.allocation.device_id,
+            )
+            result = await run_inference()
+        except Exception:
+            increment_oom_retry_total(outcome="fail")
+            raise
+
+        increment_oom_retry_total(outcome="success")
+        return result
 
     async def mark_stage_failed(
         self,

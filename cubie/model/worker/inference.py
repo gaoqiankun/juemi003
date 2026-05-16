@@ -10,6 +10,9 @@ from cubie.vram import InferenceAllocation
 class InferenceMixin:
     def estimate_inference_mb(self, options: dict[str, Any]) -> int:
         _ = options
+        hint_mb = getattr(self, "_inference_vram_hint_mb", None)
+        if hint_mb is not None:
+            return max(int(hint_mb), 1)
         return max(int(self.inference_vram_mb), 1)
 
     def begin_task_inference(self) -> None:

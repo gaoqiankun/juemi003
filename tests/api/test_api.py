@@ -4045,6 +4045,10 @@ def test_single_gpu_default_configuration_exposes_slot_metric(tmp_path: Path) ->
     assert 'vram_acquire_inference_wait_seconds_bucket{device="0",le="0.001"}' in metrics_payload
     assert "vram_evict_total" in metrics_payload
     assert 'vram_evict_total{device="0",result="success"}' in metrics_payload
+    assert "cubie_oom_retry_total" in metrics_payload
+    assert 'cubie_oom_retry_total{outcome="success"}' in metrics_payload
+    assert 'cubie_oom_retry_total{outcome="fail"}' in metrics_payload
+    assert 'cubie_oom_retry_total{outcome="no_peer"}' in metrics_payload
     assert "cubie_vram_drift_detected_total" in metrics_payload
     assert "cubie_vram_observed_mb" in metrics_payload
 

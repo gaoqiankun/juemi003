@@ -244,6 +244,7 @@ class ModelWorker(LifecycleMixin, InferenceMixin, VRAMEstimateMixin):
         self._evicting = False
         self.weight_vram_mb = 1
         self.inference_vram_mb = 1
+        self._inference_vram_hint_mb: int | None = None
         self._weight_allocation: WeightAllocation | None = None
         self._device_id: str | None = None
         self._gpu_worker: GPUWorkerHandle | None = None

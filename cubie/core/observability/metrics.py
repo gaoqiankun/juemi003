@@ -63,6 +63,7 @@ _VRAM_ACQUIRE_INFERENCE_OUTCOMES = (
     "timeout_external",
 )
 _VRAM_EVICT_RESULTS = ("success", "noop", "failure")
+_OOM_RETRY_OUTCOMES = ("success", "fail", "no_peer")
 _VRAM_ACQUIRE_INFERENCE_TOTAL = Counter(
     "vram_acquire_inference_total",
     "Total acquire_inference outcomes by device.",
@@ -94,6 +95,12 @@ _VRAM_OBSERVED_MB = Gauge(
     labelnames=("model", "kind"),
     registry=REGISTRY,
 )
+_OOM_RETRY_TOTAL = Counter(
+    "cubie_oom_retry_total",
+    "OOM retry outcomes.",
+    labelnames=("outcome",),
+    registry=REGISTRY,
+)
 
 for status in ("succeeded", "failed", "cancelled"):
     _TASK_DURATION.labels(status=status)
@@ -104,6 +111,9 @@ for stage in ("preprocess", "gpu", "export"):
 
 for result in ("success", "failure"):
     _WEBHOOK_TOTAL.labels(result=result)
+
+for outcome in _OOM_RETRY_OUTCOMES:
+    _OOM_RETRY_TOTAL.labels(outcome=outcome)
 
 _QUEUE_DEPTH.set(0)
 
@@ -175,6 +185,10 @@ def increment_vram_evict(*, device: str, result: str) -> None:
         device=str(device),
         result=str(result),
     ).inc()
+
+
+def increment_oom_retry_total(*, outcome: str) -> None:
+    _OOM_RETRY_TOTAL.labels(outcome=str(outcome)).inc()
 
 
 def record_vram_observation(

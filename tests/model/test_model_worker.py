@@ -309,8 +309,9 @@ def test_model_worker_public_inference_estimate_helpers() -> None:
         created_workers[0]._last_inference_peak_mb = 2_600
         bump_target_mb = worker.resolve_oom_bump_target_mb()
         assert bump_target_mb == 1_500
-        await worker.apply_oom_bump_target_mb(bump_target_mb)
+        worker.apply_oom_bump_target_mb(bump_target_mb)
         assert worker.inference_vram_mb == 1_000
+        assert worker.estimate_inference_mb({}) == 1_500
         assert store.updates == []
 
     asyncio.run(scenario())

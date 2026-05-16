@@ -12,6 +12,33 @@ from cubie.vram.allocator import (
 
 
 class EvictionMixin:
+    async def evict_idle_peers_on(
+        self,
+        *,
+        device_id: str,
+        requester_model_id: str,
+    ) -> list[str]:
+        normalized_device = normalize_device_id(device_id)
+        normalized_requester = normalize_model_name(requester_model_id)
+        evicted_model_ids: list[str] = []
+
+        async with self._lock:
+            idle_candidates = self.idle_candidates_on(
+                device_id=normalized_device,
+                exclude_model_id=normalized_requester,
+            )
+            for candidate_model_id, candidate_worker in idle_candidates:
+                evicted = await self.evict_worker(
+                    device_id=normalized_device,
+                    requester_model_name=normalized_requester,
+                    candidate_model_name=candidate_model_id,
+                    candidate_worker=candidate_worker,
+                )
+                if evicted:
+                    evicted_model_ids.append(candidate_model_id)
+
+        return evicted_model_ids
+
     async def evict_worker(
         self,
         *,
@@ -68,9 +95,10 @@ class EvictionMixin:
         exclude_model_id: str,
     ) -> list[tuple[str, ModelWorkerInterface]]:
         normalized_device = normalize_device_id(device_id)
+        normalized_exclude_model = normalize_model_name(exclude_model_id)
         candidates: list[tuple[str, ModelWorkerInterface]] = []
         for model_id, worker in self._worker_registry.items():
-            if model_id == exclude_model_id:
+            if model_id == normalized_exclude_model:
                 continue
             candidate_device = normalize_device_id(getattr(worker, "device_id", ""))
             if candidate_device != normalized_device:
