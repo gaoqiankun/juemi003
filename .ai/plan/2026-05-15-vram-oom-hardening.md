@@ -35,8 +35,8 @@ Branch: dev
 - [x] **M2** — 设计文档对齐
 - [x] **M3.1** — 状态机 retry 语义
 - [x] **M3.2** — 运行时 OOM 触发显式驱逐
-- [ ] **M3.3** — Provider 漏引用清理(M1 确认后)
-- [ ] **M4** — 集成测试
+- [ ] **M3.3** — Provider 漏引用清理(条件触发,等 deploy GPU A/C 结论)
+- [x] **M4** — 集成测试(T4.1–T4.3 由 M3.1/M3.2 间接覆盖,T4.4 归 M5)
 - [ ] **M5** — 部署 + 灰度验证
 
 ---
@@ -331,6 +331,26 @@ OOM 捕获后在 bump 之前显式调用 allocator 驱逐同卡 idle peer。**�
 
 - `tests/integration/test_oom_self_healing.py`(新增)
 - `tests/integration/test_oom_repro.py`(从 M1 演进,可能重命名)
+
+### M4 Outcome (2026-05-16)
+
+**Decision**: 不新建 `tests/integration/test_oom_self_healing.py`。M3.1 / M3.2 落地时已经把 plan 列出的三个核心场景覆盖完整,新建独立文件只会复制相同逻辑。M4 标 done,覆盖以现有测试为准。
+
+**Coverage map**:
+
+| M4 Task | 覆盖测试 | 文件 |
+|---|---|---|
+| T4.1 端到端 OOM → evict peer → bump → retry → 成功 | `test_gpu_stage_oom_retry_state_machine` + `test_step1x3d_fake_oom_repro_collects_retry_memory_data` | `tests/task/test_pipeline_gpu_retry.py` + `tests/integration/test_oom_repro.py` |
+| T4.2 二次 OOM → FAILED + lease release + metric fail | `test_gpu_stage_oom_retry_second_oom_metric_fail`(本次 quickfix 补 `assert lease.exited is True`) | `tests/task/test_pipeline_gpu_retry.py` |
+| T4.3 无 peer → evict 空 + no_peer 降级 | `test_gpu_stage_oom_retry_no_peer_metric_then_success` + `test_evict_idle_peers_on_returns_empty_when_no_peer_exists` | `tests/task/test_pipeline_gpu_retry.py` + `tests/vram/test_vram_allocator_eviction.py` |
+| T4.4 prod-like 手动跑 | 归 M5 部署验证(本质是 deploy 任务,不在测试集) | — |
+
+**Acceptance**:
+- AC4.1 PASS — 集成 / 系统级测试 ≥3 用例(状态机 / fail / no_peer-then-success / 端到端 repro 共 4 个核心用例)。
+- AC4.2 PASS — `uv run pytest tests -q` → 310 passed,baseline 301 → +9 ≥ +6。
+- AC4.3 PASS — `uv run ruff check .` → 0 issue,纯后端不涉及 npm build。
+
+**Quickfix**:`tests/task/test_pipeline_gpu_retry.py::test_gpu_stage_oom_retry_second_oom_metric_fail` 补一行 `assert lease.exited is True`,显式断言 plan T4.2 的「lease 自动 release」(原本由 `async with lease` 语义隐式保证)。
 
 ---
 

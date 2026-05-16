@@ -426,5 +426,6 @@ def test_gpu_stage_oom_retry_second_oom_metric_fail() -> None:
         assert result.status == TaskStatus.FAILED
         assert worker.run_calls == 2
         assert after == before + 1.0
+        assert lease.exited is True
 
     asyncio.run(scenario())
