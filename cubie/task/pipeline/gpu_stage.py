@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import traceback
+from typing import Awaitable, Callable
 
 from cubie.model.worker import ModelWorker, log_cuda_memory_snapshot
 from cubie.stage import BaseStage
 from cubie.task import RequestSequence, TaskStatus
 from cubie.vram import InferenceLease
+
+_GPUInferenceRunner = Callable[[], Awaitable[RequestSequence]]
 
 
 class GPUStageMixin:
@@ -67,8 +70,34 @@ class GPUStageMixin:
         model_worker: ModelWorker,
         lease: InferenceLease,
     ) -> RequestSequence:
+        run_with_inference_retry = getattr(gpu_stage, "run_with_inference_retry", None)
+        if not callable(run_with_inference_retry):
+            raise RuntimeError("gpu stage does not support inference-only retry")
+
+        async def retry_handler(run_inference: _GPUInferenceRunner) -> RequestSequence:
+            return await self._run_gpu_inference_with_oom_retry(
+                run_inference=run_inference,
+                sequence=sequence,
+                model_worker=model_worker,
+                lease=lease,
+            )
+
+        return await run_with_inference_retry(
+            sequence,
+            on_update=self.publish_update,
+            retry_handler=retry_handler,
+        )
+
+    async def _run_gpu_inference_with_oom_retry(
+        self,
+        *,
+        run_inference: _GPUInferenceRunner,
+        sequence: RequestSequence,
+        model_worker: ModelWorker,
+        lease: InferenceLease,
+    ) -> RequestSequence:
         try:
-            return await gpu_stage.run(sequence, on_update=self.publish_update)
+            return await run_inference()
         except Exception as first_error:
             from cubie.task.pipeline import looks_like_oom
 
@@ -81,9 +110,17 @@ class GPUStageMixin:
                 model_id=sequence.model,
                 device_id=lease.allocation.device_id,
             )
+            await self.publish_update(
+                sequence,
+                "oom_retry",
+                {
+                    "status": sequence.status.value,
+                    "stage": sequence.current_stage,
+                    "message": str(first_error),
+                },
+            )
 
         bump_target_mb = model_worker.resolve_oom_bump_target_mb()
-        await model_worker.apply_oom_bump_target_mb(bump_target_mb)
         model_worker.empty_cuda_cache()
         log_cuda_memory_snapshot(
             self._logger,
@@ -92,6 +129,8 @@ class GPUStageMixin:
             model_id=sequence.model,
             device_id=lease.allocation.device_id,
         )
+        # M3.2: insert evict_idle_peers_on(...) here.
+        # M3.2: insert apply_oom_bump_target_mb(...) here.
         await lease.bump_and_retry_once(bump_target_mb)
         await model_worker.apply_inference_allocation(lease.allocation)
         log_cuda_memory_snapshot(
@@ -101,7 +140,7 @@ class GPUStageMixin:
             model_id=sequence.model,
             device_id=lease.allocation.device_id,
         )
-        return await gpu_stage.run(sequence, on_update=self.publish_update)
+        return await run_inference()
 
     async def mark_stage_failed(
         self,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, Awaitable, Callable, cast
 
 from cubie.model import BaseModelProvider, GenerationResult, ModelRuntime
 from cubie.model.gpu import GPUSlotScheduler, GPUWorkerHandle
@@ -174,6 +174,25 @@ class LeaseGPUStage(BaseStage):
         sequence: RequestSequence,
         on_update: StageUpdateHandler | None = None,
     ) -> RequestSequence:
+        async def run_once(run_inference: Callable[[], Awaitable[RequestSequence]]) -> RequestSequence:
+            return await run_inference()
+
+        return await self.run_with_inference_retry(
+            sequence,
+            on_update=on_update,
+            retry_handler=run_once,
+        )
+
+    async def run_with_inference_retry(
+        self,
+        sequence: RequestSequence,
+        *,
+        on_update: StageUpdateHandler | None = None,
+        retry_handler: Callable[
+            [Callable[[], Awaitable[RequestSequence]]],
+            Awaitable[RequestSequence],
+        ],
+    ) -> RequestSequence:
         sequence.transition_to(
             TaskStatus.GPU_QUEUED,
             current_stage=TaskStatus.GPU_QUEUED.value,
@@ -181,7 +200,16 @@ class LeaseGPUStage(BaseStage):
             estimated_wait_seconds=0,
         )
         await self._emit_update(sequence, on_update)
+        return await retry_handler(
+            lambda: self.run_inference_only(sequence, on_update=on_update)
+        )
 
+    async def run_inference_only(
+        self,
+        sequence: RequestSequence,
+        *,
+        on_update: StageUpdateHandler | None = None,
+    ) -> RequestSequence:
         sequence.assigned_worker_id = self._worker.worker_id
         try:
             results = await self._worker.run_batch(
@@ -193,6 +221,8 @@ class LeaseGPUStage(BaseStage):
             raise StageExecutionError(TaskStatus.GPU_SS.value, str(exc)) from exc
 
         for status in (TaskStatus.GPU_SS, TaskStatus.GPU_SHAPE, TaskStatus.GPU_MATERIAL):
+            if status == sequence.status:
+                continue
             sequence.transition_to(status, current_stage=status.value)
             await self._emit_update(sequence, on_update)
         sequence.generation_result = results[0]

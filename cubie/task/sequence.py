@@ -170,6 +170,9 @@ class RequestSequence:
         error_message: str | None = None,
         failed_stage: str | None = None,
     ) -> None:
+        if status == self.status:
+            return
+
         if status != self.status and status not in ALLOWED_TRANSITIONS[self.status]:
             raise ValueError(f"invalid transition: {self.status.value} -> {status.value}")
 

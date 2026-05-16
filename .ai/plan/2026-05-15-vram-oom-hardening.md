@@ -33,7 +33,7 @@ Branch: dev
 
 - [x] **M1** — 诊断与数据采集(A/C 结论待 deploy GPU 复跑)
 - [x] **M2** — 设计文档对齐
-- [ ] **M3.1** — 状态机 retry 语义
+- [x] **M3.1** — 状态机 retry 语义
 - [ ] **M3.2** — 运行时 OOM 触发显式驱逐
 - [ ] **M3.3** — Provider 漏引用清理(M1 确认后)
 - [ ] **M4** — 集成测试
@@ -175,6 +175,34 @@ Branch: dev
 - `cubie/task/sequence.py`
 - `tests/stage/test_gpu_stage.py`(扩展)
 - `tests/task/test_pipeline_gpu_retry.py`(新增)
+
+### M3.1 Outcome (2026-05-16)
+
+**Done**:
+- `cubie/stage/gpu_stage.py` 把 `GPUStage.run` 拆为 `_setup_and_acquire_slot` / `run_inference_only`(对外可独立调用)/ `_release_slot` 三段;新增 `run_with_inference_retry(retry_handler=...)` 把一次 setup/acquire + N 次 inference + 一次 release 的协调权交给调用方;default `run()` 退化为不 retry 的等价调用。
+- `cubie/task/pipeline/gpu_stage.py::run_gpu_with_oom_retry` 改造为通过 `gpu_stage.run_with_inference_retry` 注入 OOM-retry 闭包,retry 只调 `run_inference_only`,不重跑 setup/acquire/`transition_to(gpu_queued)`;M3.2 钩子留为两行占位注释。
+- `cubie/task/sequence.py::transition_to` 同 status 改为真 noop(不更新 `updated_at`、不发事件、不抛异常)。
+- `cubie/stage/gpu_stage.py::handle_progress` 引入 `_GPU_STATUS_ORDER` 单调检查:`next_order <= current_order` 时早退,从根上抑制 retry 重放 GPU sub-status 进度回调倒退。
+- OOM 捕获后发 `oom_retry` update 事件作为客户端显式 retry 信号,**不**改 status,保持状态机单调。
+
+**Acceptance**:
+- AC3.1.1 PASS — 复现脚本不再触发 invalid transition。
+- AC3.1.2 PASS — retry 路径事件序列:`gpu_queued → gpu_ss → gpu_shape → oom_retry(status 保持 gpu_shape)→ gpu_material → exporting → succeeded`,无倒退。
+- AC3.1.3 PASS — 新增 3 测试(plan 要求 ≥2):`test_gpu_stage_oom_retry_state_machine` / `test_progress_idempotent_same_status` / `test_transition_to_same_status_is_true_noop`。
+- AC3.1.4 PASS — `uv run python -m pytest tests -q` → **304 passed**(baseline 301 → +3);`uv run ruff check .` → 0 issue。
+
+**Cross-module behavior(.ai/decisions.md 已留痕 D-VRAM-2 边界)**:
+- same-status `transition_to` 全局成为真 noop;Orchestrator grep 验证无生产调用方依赖同 status 调用刷 `updated_at`(所有生产调用都是跨状态推进)。
+- GPU progress callback 现在按 `_GPU_STATUS_ORDER` 单调过滤,retry 重放回调被无声吞掉(不发事件、不更新 stage stats),只有真正前进的 sub-status 才触发副作用。
+- 新增 `oom_retry` update 事件类型 — 客户端不依赖时可忽略;消费 SSE 的 client 看到该 type 应理解为「发生过一次 OOM 自愈,task status 不变」。
+
+**Friction(已 surface 到 `.ai/friction-log.md` 待 Orchestrator 落档)**:
+- plan Files 段把 `tests/stage/test_gpu_stage.py` 写作「扩展」,但该文件不存在;Worker 选择新建而非污染已有 `test_gpu_stage_migration.py`,正确。
+- `tests/inference_lease_test_utils.py::LeaseGPUStage` 是测试-only fake stage,必须同步实现 `run_inference_only` / `run_with_inference_retry` 新 contract,否则既有 lease 测试断裂 — 已更新。这类 fake stage 与生产 contract 的同步成本,未来引入新 stage 接口时需要预算。
+
+**遗留(进入 M3.2 / M3.3 前注意)**:
+- M3.2 在 `cubie/task/pipeline/gpu_stage.py:132-133` 的两条占位注释处插入 `evict_idle_peers_on(...)` / `apply_oom_bump_target_mb(...)`;不要改 retry 边界,边界已由 M3.1 锁死。
+- M3.3 仍按 M1 条件触发原则等待 deploy GPU A/C 结论。
 
 ---
 
