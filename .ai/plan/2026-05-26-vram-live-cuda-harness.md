@@ -46,10 +46,12 @@ Branch: feat/vram-manager-redesign
 - `CudaBackend`:用 `torch.cuda` 真实分配占位显存模拟权重/推理工作集,
   真实读 `mem_get_info`。torch 仅在此模块延迟 import,纯内核不依赖 torch。
 
-### M3 — 通用测试模型(真实 PyTorch)
+### M3 — 通用测试模型(真实 PyTorch,与真实 3D 模型行为同构)
 - `GenericModel` 是**真实 `nn.Module`**:参数张量 = weight 常驻显存,前向激活/
   中间张量 = inference 工作集 —— 占用行为与真实 pytorch 3D 模型同构,**不是**
   无意义 cudaMalloc 占位。
+- **行为同构要求(用户强调)**:真实 `load → 推理 → unload` 生命周期、显存
+  占用/释放模式都要贴近真实 3D 模型,小但不是玩具,这样实验结论才能外推到真实模型。
 - 声明确定性需求 `vram_demand(model_id, options) -> ProviderDemand`
   (实现 M-redesign 的 `ModelDemandCalculator`),`load`/`run`/`unload` 真实加载参数 /
   跑前向 / 释放。
@@ -67,6 +69,10 @@ Branch: feat/vram-manager-redesign
 - probe 刷新:用实测校正 `external_mb` + 暴露漂移。
 
 ### M5 — 真实场景实验 + 断言(本地单卡)
+**硬验收标准(用户强调)**:本地真机【穷举各种情况】,系统必须【全部鲁棒稳定】
+才算符合预期 —— happy path 通过不够,要经得起穷举压测(并发、反复 load/evict、
+OOM 边界、释放后复用、碎片、异常中断/中途失败回滚等)。
+
 真实跑起来并断言系统行为(GPU-marked 测试,需本地 CUDA):
 - 原地运行:常驻模型只需推理余量即原地跑。
 - 空闲 LRU 驱逐:空闲常驻按 LRU 真实被卸载腾地。
