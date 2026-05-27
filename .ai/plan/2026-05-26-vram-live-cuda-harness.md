@@ -1,7 +1,7 @@
 # VRAM 通用显存管理系统 — 真实 CUDA 运行壳 + 通用模型实验
 
 Date: 2026-05-26
-Status: in-progress
+Status: done
 Branch: feat/vram-manager-redesign
 
 ## Goal
@@ -124,3 +124,40 @@ OOM 边界、释放后复用、碎片、异常中断/中途失败回滚等)。
 - 生产 engine/stage 接线(本 plan 只做独立运行壳 + 实验)。
 - 本地跨卡 / 迁移真实验证(物理单卡,延后 deploy)。
 - 前端、provider vendor/ext 改动。
+
+## Summary
+
+M1–M5 全部落地并验收通过(单卡 RTX A4000 16GB,真实 CUDA)。纯放置内核
+(`planner`/`simulation`/`demand`/`types`)之上构建了完整运行层:torch-deferred
+`CudaBackend`(M2)、行为同构的真实 `nn.Module` 通用模型 + 确定性需求接缝(M3)、
+单写者有状态 `ResidentManager`(M4),并以 GPU 穷举场景套件证明系统在压测下鲁棒
+稳定(M5)。`pyproject.toml` / `uv.lock` 零改动,torch 仅在本地 `.venv-gpu` 承载。
+
+## Key Decisions
+
+- `ResidentManager.acquire` 用 `backend.allocate_inference` 占位块持有推理租约,
+  **不**在 acquire 内调用 `GenericModel.run()` 前向——避免双重计账;M5 另以
+  `run_real_forward()` 在活跃租约期间真实跑前向并对账(峰值/残留在容差内)。
+- M5 全部为测试侧实现,**零生产代码改动**:`LogicalCapacityBackend` 包装真实
+  `CudaBackend`,以「报告逻辑容量」驱动单卡上的驱逐/拒绝/边界路径;真 OOM 用
+  「逻辑容量 > 物理容量」的发散触发真实 cudaOOM 走故障路径。
+- 串行化证明:`CountingCudaBackend` 计数并发后端写,`max_active_backend_writes==1`。
+
+## Changes
+
+- M2: `cubie/vram/manager/backend.py`, `cuda_backend.py`(已先行 commit)。
+- M3: `cubie/vram/manager/model.py`(`GenericModel` + 3 类 profile + 需求接缝)、
+  `tests/vram/manager/test_generic_model_gpu.py`。commit `8f32f6d`。
+- M4: `cubie/vram/manager/scheduler.py`(`ResidentManager`)、
+  `tests/vram/manager/test_resident_manager.py` + `_gpu.py`。commit `2b71d31`。
+- M5: `tests/vram/manager/_live_cuda_harness.py`、`test_resident_manager_m5_gpu.py`、
+  `test_resident_manager_m5_stress_gpu.py`(11 场景全 PASS)。
+
+## Notes
+
+- 验证:GPU 9 passed(`.venv-gpu`)、`tests/vram/manager` 60 passed、
+  `tests/vram` 64 passed/15 skipped、`ruff` clean。
+- 对账容差:drift 160MB / forward 64MB(CUDA caching allocator 残留,合理)。
+- 延后 deploy 双卡:跨卡放置 + MIGRATE 真实验证;代码结构证明换多卡仅需 Backend
+  报告更多设备,调度逻辑不变。
+- `.venv-gpu` 缺 NumPy 触发一条 torch warning,不影响 CUDA 测试。
