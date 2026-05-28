@@ -1,7 +1,7 @@
 # VRAM 显存管理器 — 本地用真实 provider 逻辑流程实跑 + 完善到符合要求
 
 Date: 2026-05-27
-Status: in-progress
+Status: done
 Branch: feat/vram-manager-redesign
 
 ## Goal
@@ -112,3 +112,49 @@ progress_cb, cancel_flags)` / `export_glb` / `CUBIE_FAKE_OOM` 注入。
   (真实流程/职责/OOM 自愈语义,注意 §9 路径表已废、§10 已知局限、§11 lease 动机)。
 - 真实流程权威映射见 Explore 报告(本轮),file:line 锚点须写进 M2/报告。
 - 大任务,增量推进:M1 跑通并暴露问题 → 确认 → 再 M3 改生产。每里程碑 Orchestrator 验收。
+
+## Summary
+
+新管理器 `ResidentManager` 在本地 A4000 16GB 经 Docker 隔离真跑全套真实
+provider 流程(11 个 live scenario,全部 exit=0):M1+M2 给出 scaled 替身 +
+真实编排 runner(commit dfdf3cb),M3 G2 把 runtime OOM fault path 内化进
+`ResidentManager.handle_inference_oom`(commit 2534d7c),最后一轮针对性
+expose 三个 scenario 把 G1/G3/G5 三条已知差距压完:G1 等价、G3 等价、
+G5 by-design。本 plan 收尾。后续真实 provider 接入 / 双卡 / async 走
+deploy 阶段另 plan。
+
+## Key Decisions
+
+- G1 weight/inference 窗口语义 — **真跑等价于真实 ModelWorker.load + 每任务
+  reserve_for_task**:weight 仅 load 一次、inference 按 options 重分配、
+  release 后 inference 归零。无需改 manager。
+- G3 export 窗口账本 — **acquire 持窗口能真覆盖 export**:export 期间 3 次
+  `refresh_probes()` 后 `device.inference_mb` 仍持 demand,不被 manager 误归
+  零;release 后才回 weight-only。无需改 manager。
+- G5 declared vs measured drift — **by design**:declared `ProviderDemand`
+  是模型级账本唯一权威,measured 漂移由 `DeviceProbe.external_mb`(每次
+  `refresh_probes()` 重算 `max(observed - reserved - ledger, 0)`)吸收,
+  经 `DeviceState.capacity_mb = total - reserved - external_mb` 反映到
+  `plan_placement`。旧 `correct_weight` 的角色已被 external_mb 取代,
+  不再把 drift 冠名回某模型 `weight_mb`。风险面:caller 释放后 external
+  自然消失;UI/报表若只看 weight+inference 会少报 caller 自身溢出,probe
+  实测已可补足。runtime OOM 由 G2 fault path 兜底。
+
+## Changes
+
+- `cubie/vram/manager/live/runner.py` +251:新增
+  `scenario_weight_inference_window_split`(runner.py:205)、
+  `scenario_export_window_ledger`(runner.py:281)、
+  `scenario_account_drift_real_overrun`(runner.py:353);`ALL_SCENARIOS`
+  注册 (runner.py:450-461)。expose-only,未碰生产 manager。
+- 验证:`uv run python -m pytest tests/vram -q` 67 passed / 31 skipped;
+  `uv run ruff check .` passed;Docker 11/11 live scenarios exit=0
+  (`.ai/tmp/live-run-all-summary-20260528-135133.txt`)。
+
+## Completion Notes
+
+- 既有局限留 deploy 处理:跨卡放置(单卡环境验证不了)、真实 3D 模型装载
+  (本地 16GB 装不下)、async 接线、删除旧 `cubie.vram.allocator` 切换路径。
+- 设计文档(`.ai/decisions.md` / `.ai/vram-management-design.md`)同步 G5
+  by-design 表述由 plan 2026-05-26-design-docs-alignment 承接,本 commit
+  不混入。

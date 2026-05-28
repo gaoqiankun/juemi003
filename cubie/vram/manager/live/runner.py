@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import threading
 
+from cubie.vram.manager.types import DecisionKind
+
 from .flow import LiveFlowHarness, looks_like_oom
 from .telemetry import flush_cuda, log_snapshot, reset_peak_memory
 
@@ -17,6 +19,8 @@ OOM_OPTIONS = {
     "max_facenum": 100_000,
 }
 REJECT_OPTIONS = {**OOM_OPTIONS, "batch_size": 3}
+G3_EXPORT_MESH_MB = 512
+G5_REQUESTER_OVERRUN_MB = 512
 
 
 class LiveRealFlowRunner(LiveFlowHarness):
@@ -198,6 +202,250 @@ class LiveRealFlowRunner(LiveFlowHarness):
             self.require_backend(),
         )
 
+    def scenario_weight_inference_window_split(self) -> None:
+        self.new_manager("weight_inference_window_split")
+        sequence = [
+            ("low_first", {}, DecisionKind.PLACE),
+            ("high_middle", BUSY_OPTIONS, DecisionKind.RUN_IN_PLACE),
+            ("low_again", {}, DecisionKind.RUN_IN_PLACE),
+        ]
+        inference_mb_by_step: list[int] = []
+        for step, options, expected_kind in sequence:
+            result = self.acquire(STEP1, options, f"g1.{step}.acquire")
+            self._assert_live(
+                f"g1.{step}.accepted",
+                result.accepted,
+                decision=result.decision,
+            )
+            self._assert_live(
+                f"g1.{step}.decision_kind",
+                result.decision.kind is expected_kind,
+                expected=expected_kind,
+                actual=result.decision.kind,
+            )
+            inference_mb_by_step.append(result.demand.inference_mb)
+            self._assert_live(
+                f"g1.{step}.inference_ledger_matches_options",
+                self._device_inference_mb() == result.demand.inference_mb,
+                expected_mb=result.demand.inference_mb,
+                actual_mb=self._device_inference_mb(),
+            )
+            log_snapshot(
+                self.logger,
+                f"g1.{step}.held_window",
+                self.require_manager(),
+                self.require_backend(),
+                options=options,
+                demand=result.demand,
+            )
+            self.release(STEP1, f"g1.{step}.release")
+            self._assert_live(
+                f"g1.{step}.release_returns_to_weight_only",
+                self._device_inference_mb() == 0,
+                actual_mb=self._device_inference_mb(),
+            )
+
+        calls = self.require_backend().calls
+        load_calls = [call for call in calls if call.startswith(f"load:{STEP1}:")]
+        release_weight_calls = [
+            call for call in calls if call == f"release-weight:{STEP1}"
+        ]
+        inference_calls = [
+            call for call in calls if call.startswith(f"inference:{STEP1}:0:")
+        ]
+        self._assert_live(
+            "g1.low_high_low_demands_differ",
+            inference_mb_by_step[0] < inference_mb_by_step[1]
+            and inference_mb_by_step[2] == inference_mb_by_step[0],
+            inference_mb_by_step=inference_mb_by_step,
+        )
+        self._assert_live(
+            "g1.weight_loaded_once",
+            len(load_calls) == 1 and not release_weight_calls,
+            load_calls=load_calls,
+            release_weight_calls=release_weight_calls,
+        )
+        self._assert_live(
+            "g1.inference_allocated_per_task",
+            len(inference_calls) == len(sequence),
+            inference_calls=inference_calls,
+        )
+        self.logger.event(
+            "g1.conclusion",
+            inference_mb_by_step=inference_mb_by_step,
+            weight_load_calls=load_calls,
+            inference_calls=inference_calls,
+            equivalent=True,
+        )
+
+    def scenario_export_window_ledger(self) -> None:
+        self.new_manager("export_window_ledger")
+        result = self.acquire(HUNYUAN, {}, "g3.acquire_export_window")
+        if not result.accepted:
+            self.logger.event("g3.unexpected_reject", decision=result.decision)
+            return
+        provider = self.provider(HUNYUAN)
+        simulated_mesh = None
+        try:
+            reset_peak_memory()
+            run_results = asyncio.run(provider.run_batch([object()], {}))
+            log_snapshot(
+                self.logger,
+                "g3.after_run_batch_before_export_mesh",
+                self.require_manager(),
+                self.require_backend(),
+                stage_stats=provider.last_run_stats,
+                mesh_is_cuda=getattr(run_results[0].mesh, "is_cuda", None),
+            )
+
+            import torch
+
+            simulated_mesh = torch.empty(
+                G3_EXPORT_MESH_MB * 1024 * 1024,
+                dtype=torch.uint8,
+                device="cuda:0",
+            )
+            simulated_mesh.fill_(1)
+            torch.cuda.synchronize()
+            for index in range(3):
+                probes = self.require_manager().refresh_probes()
+                self._assert_live(
+                    f"g3.refresh_{index}.inference_still_held",
+                    self._device_inference_mb() == result.demand.inference_mb,
+                    expected_mb=result.demand.inference_mb,
+                    actual_mb=self._device_inference_mb(),
+                    probes=probes,
+                )
+            log_snapshot(
+                self.logger,
+                "g3.export_window_mesh_held",
+                self.require_manager(),
+                self.require_backend(),
+                simulated_mesh_mb=G3_EXPORT_MESH_MB,
+            )
+            provider.export_glb(
+                run_results[0],
+                self.output_dir / "g3-export-window-ledger.glb",
+                {},
+            )
+            log_snapshot(
+                self.logger,
+                "g3.after_export_before_simulated_mesh_release",
+                self.require_manager(),
+                self.require_backend(),
+                simulated_mesh_mb=G3_EXPORT_MESH_MB,
+            )
+        finally:
+            simulated_mesh = None
+            flush_cuda()
+            self.release(HUNYUAN, "g3.release_after_export")
+        self._assert_live(
+            "g3.release_returns_to_weight_only",
+            self._device_inference_mb() == 0,
+            actual_mb=self._device_inference_mb(),
+        )
+        self.logger.event(
+            "g3.conclusion",
+            export_window_covered=True,
+            simulated_mesh_mb=G3_EXPORT_MESH_MB,
+        )
+
+    def scenario_account_drift_real_overrun(self) -> None:
+        self.new_manager("account_drift_real_overrun")
+        result = self.acquire(TRELLIS, {}, "g5.acquire_declared_demand")
+        if not result.accepted:
+            self.logger.event("g5.unexpected_reject", decision=result.decision)
+            return
+        requester_extra = None
+        try:
+            import torch
+
+            requester_extra = torch.empty(
+                G5_REQUESTER_OVERRUN_MB * 1024 * 1024,
+                dtype=torch.uint8,
+                device="cuda:0",
+            )
+            requester_extra.fill_(1)
+            torch.cuda.synchronize()
+            first_probe = self.require_manager().refresh_probes()[0]
+            self._assert_live(
+                "g5.first_probe_detects_requester_overrun_drift",
+                first_probe.drift_mb >= G5_REQUESTER_OVERRUN_MB - 128,
+                expected_min_mb=G5_REQUESTER_OVERRUN_MB - 128,
+                probe=first_probe,
+            )
+            self._assert_live(
+                "g5.first_probe_marks_external_pressure",
+                first_probe.external_mb >= G5_REQUESTER_OVERRUN_MB - 128,
+                expected_min_mb=G5_REQUESTER_OVERRUN_MB - 128,
+                probe=first_probe,
+            )
+            residency = self._single_residency(TRELLIS)
+            self._assert_live(
+                "g5.ledger_remains_declared_not_corrected",
+                residency.weight_mb == result.demand.weight_mb
+                and self._device_inference_mb() == result.demand.inference_mb,
+                demand=result.demand,
+                residency=residency,
+                device_inference_mb=self._device_inference_mb(),
+            )
+            log_snapshot(
+                self.logger,
+                "g5.after_requester_overrun_probe",
+                self.require_manager(),
+                self.require_backend(),
+                requester_extra_mb=G5_REQUESTER_OVERRUN_MB,
+                first_probe=first_probe,
+                exposes_no_model_level_correction=True,
+            )
+            second_probe = self.require_manager().refresh_probes()[0]
+            self.logger.event(
+                "g5.second_probe_after_external_baseline_update",
+                first_probe=first_probe,
+                second_probe=second_probe,
+                drift_folded_into_external=abs(second_probe.drift_mb) <= 128,
+            )
+        finally:
+            requester_extra = None
+            flush_cuda()
+            self.release(TRELLIS, "g5.release_after_drift_probe")
+        self._assert_live(
+            "g5.release_returns_to_weight_only",
+            self._device_inference_mb() == 0,
+            actual_mb=self._device_inference_mb(),
+        )
+        self.logger.event(
+            "g5.conclusion",
+            drift_detected=True,
+            model_level_correction=False,
+            recommendation=(
+                "manager exposes drift as external pressure but does not correct "
+                "residency weight/inference"
+            ),
+        )
+
+    def _device_inference_mb(self) -> int:
+        return self.require_manager().devices[0].inference_mb
+
+    def _single_residency(self, model_id: str):
+        matches = [
+            residency
+            for residency in self.require_manager().residencies
+            if residency.model_id == model_id
+        ]
+        self._assert_live(
+            f"{model_id}.single_residency",
+            len(matches) == 1,
+            matches=matches,
+        )
+        return matches[0]
+
+    def _assert_live(self, check: str, condition: bool, **data) -> None:
+        event_name = "live_assert.pass" if condition else "live_assert.fail"
+        self.logger.event(event_name, check=check, **data)
+        if not condition:
+            raise AssertionError(check)
+
 
 ALL_SCENARIOS = [
     "single_lifecycle",
@@ -208,4 +456,7 @@ ALL_SCENARIOS = [
     "true_oom_fault_path",
     "concurrent_acquires",
     "external_drift",
+    "weight_inference_window_split",
+    "export_window_ledger",
+    "account_drift_real_overrun",
 ]
