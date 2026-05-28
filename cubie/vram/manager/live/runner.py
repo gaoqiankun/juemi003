@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import threading
 
 from cubie.vram.manager.backend import BackendOOMError
@@ -23,6 +24,32 @@ OOM_OPTIONS = {
 REJECT_OPTIONS = {**OOM_OPTIONS, "batch_size": 3}
 G3_EXPORT_MESH_MB = 512
 G5_REQUESTER_OVERRUN_MB = 512
+LONG_SEQUENCE_CYCLES = 60
+LONG_SEQUENCE_DRIFT_THRESHOLD_MB = 80
+LONG_SEQUENCE_SEED = 20260528
+LONG_SEQUENCE_OOM_RETRY_BUMP_MB = 256
+LONG_SEQUENCE_OOM_RUNS = {5, 13}
+LONG_SEQUENCE_MODELS = (STEP1, HUNYUAN, TRELLIS)
+LONG_SEQUENCE_HIGH_OPTIONS = {
+    STEP1: {
+        "resolution": 640,
+        "num_inference_steps": 35,
+        "texture_steps": 35,
+        "max_facenum": 60_000,
+    },
+    HUNYUAN: {
+        "resolution": 768,
+        "num_steps": 45,
+        "max_facenum": 60_000,
+    },
+    TRELLIS: {
+        "resolution": 1536,
+        "ss_steps": 18,
+        "shape_steps": 18,
+        "material_steps": 18,
+        "max_num_tokens": 70_000,
+    },
+}
 
 
 class LiveRealFlowRunner(LiveFlowHarness):
@@ -487,6 +514,190 @@ class LiveRealFlowRunner(LiveFlowHarness):
         self._assert_live("retry_also_oom_followup_succeeded", result.accepted)
         self.release(TRELLIS, "weight_retry.followup_release")
 
+
+    def scenario_long_sequence_ledger_drift(self) -> None:
+        self.new_manager("long_sequence_ledger_drift")
+        rng = random.Random(LONG_SEQUENCE_SEED)
+        evict_events: list[dict[str, object]] = []
+        oom_events: list[dict[str, object]] = []
+        drift_history: dict[str, list[int]] = {}
+        cycle_records: list[dict[str, object]] = []
+        events = (evict_events, oom_events, cycle_records)
+        state = (None, {}, False, 0, 0)
+
+        for cycle in range(1, LONG_SEQUENCE_CYCLES + 1):
+            state = self._long_sequence_cycle(cycle, rng, state, events)
+            self._long_sequence_maybe_assert_drift(cycle, drift_history)
+
+        self._long_sequence_release_active_if_any(state[0])
+        self._long_sequence_assert_drift(LONG_SEQUENCE_CYCLES, drift_history)
+        self._long_sequence_assert_final_state(
+            cycle_records=cycle_records,
+            evict_events=evict_events,
+            oom_events=oom_events,
+            drift_history=drift_history,
+        )
+
+    def _long_sequence_cycle(self, cycle: int, rng: random.Random, state, events):
+        active_model_id, active_options, active_ran, acquire_count, run_count = state
+        if active_model_id is None:
+            acquired = self._long_sequence_acquire_cycle(cycle, acquire_count, rng, events)
+            return acquired[0], acquired[1], acquired[2], acquired[3], run_count
+        model_id = active_model_id
+        options = active_options
+        if not active_ran and self._long_sequence_should_run(cycle, run_count, rng):
+            ran = self._long_sequence_run_cycle(cycle, model_id, options, run_count, events)
+            return model_id, options, ran[1], acquire_count, ran[0]
+        released = self._long_sequence_release_cycle(cycle, model_id, active_ran, events)
+        return released[0], released[1], released[2], acquire_count, run_count
+
+    def _long_sequence_acquire_cycle(
+        self,
+        cycle: int,
+        acquire_count: int,
+        rng: random.Random,
+        events,
+    ) -> tuple[str | None, dict[str, object], bool, int]:
+        evict_events = events[0]
+        cycle_records = events[2]
+        model_id = LONG_SEQUENCE_MODELS[acquire_count % len(LONG_SEQUENCE_MODELS)]
+        active_options = self._long_sequence_options(model_id, cycle, rng)
+        result = self.acquire(model_id, active_options, f"long.cycle_{cycle:02d}.acquire")
+        record: dict[str, object] = {
+            "cycle": cycle,
+            "op": "acquire",
+            "model_id": model_id,
+            "accepted": result.accepted,
+            "decision_kind": result.decision.kind.value,
+            "options": active_options,
+        }
+        self._long_sequence_record_eviction(
+            cycle,
+            "planner",
+            model_id,
+            result.decision.evict_model_ids,
+            evict_events,
+            True,
+        )
+        self._long_sequence_log_cycle(record, cycle_records)
+        active_model_id = model_id if result.accepted else None
+        return active_model_id, active_options, False, acquire_count + 1
+
+    def _long_sequence_run_cycle(
+        self,
+        cycle: int,
+        model_id: str,
+        options: dict[str, object],
+        run_count: int,
+        events,
+    ) -> tuple[int, bool]:
+        evict_events, oom_events, cycle_records = events
+        run_count += 1
+        inject_oom = run_count in LONG_SEQUENCE_OOM_RUNS
+        evicted, g2_retry = self._long_sequence_run_batch(
+            model_id, options, cycle, run_count, inject_oom
+        )
+        self._long_sequence_record_eviction(
+            cycle, "g2_retry", model_id, evicted, evict_events, False
+        )
+        self._long_sequence_record_oom(
+            cycle, run_count, model_id, inject_oom, g2_retry, oom_events
+        )
+        record = {
+            "cycle": cycle,
+            "op": "run_batch",
+            "model_id": model_id,
+            "run_count": run_count,
+            "g2_retry": g2_retry,
+            "injected_oom": inject_oom,
+            "options": options,
+        }
+        self._long_sequence_log_cycle(record, cycle_records)
+        return run_count, True
+
+    def _long_sequence_release_cycle(
+        self,
+        cycle: int,
+        active_model_id: str | None,
+        active_ran: bool,
+        events,
+    ) -> tuple[None, dict[str, object], bool]:
+        if active_model_id is None:
+            raise AssertionError("long_sequence.release_without_active")
+        cycle_records = events[2]
+        self._long_sequence_release_and_flush(
+            active_model_id, f"long.cycle_{cycle:02d}.release"
+        )
+        record = {
+            "cycle": cycle,
+            "op": "release",
+            "model_id": active_model_id,
+            "ran_before_release": active_ran,
+        }
+        self._long_sequence_log_cycle(record, cycle_records)
+        return None, {}, False
+
+    def _long_sequence_release_active_if_any(self, active_model_id) -> None:
+        if active_model_id is None:
+            return
+        self._long_sequence_release_and_flush(active_model_id, "long.final.release_active")
+
+    def _long_sequence_maybe_assert_drift(
+        self,
+        cycle: int,
+        drift_history: dict[str, list[int]],
+    ) -> None:
+        if cycle % 10 == 0:
+            self._long_sequence_assert_drift(cycle, drift_history)
+
+    def _long_sequence_record_eviction(
+        self,
+        cycle: int,
+        source: str,
+        model_id: str,
+        evicted_model_ids,
+        evict_events: list[dict[str, object]],
+        emit_event: bool,
+    ) -> None:
+        if not evicted_model_ids:
+            return
+        event = {
+            "cycle": cycle,
+            "source": source,
+            "model_id": model_id,
+            "evicted_model_ids": evicted_model_ids,
+        }
+        evict_events.append(event)
+        if emit_event:
+            self.logger.event("long_sequence.evict", **event)
+
+    def _long_sequence_record_oom(
+        self,
+        cycle: int,
+        run_count: int,
+        model_id: str,
+        inject_oom: bool,
+        g2_retry: bool,
+        oom_events: list[dict[str, object]],
+    ) -> None:
+        if not g2_retry:
+            return
+        event = {
+            "cycle": cycle,
+            "run_count": run_count,
+            "model_id": model_id,
+            "injected_oom": inject_oom,
+        }
+        oom_events.append(event)
+
+    def _long_sequence_log_cycle(
+        self,
+        record: dict[str, object],
+        cycle_records: list[dict[str, object]],
+    ) -> None:
+        cycle_records.append(record)
+        self.logger.event("long_sequence.cycle", **record)
+
     def _arm_weight_load_oom(
         self, model_id: str, pressure_mb: int, *, release_after_oom: bool
     ) -> list[object]:
@@ -528,6 +739,318 @@ class LiveRealFlowRunner(LiveFlowHarness):
         backend.load_weight = load_weight
         return pressure
 
+
+    def _long_sequence_options(
+        self,
+        model_id: str,
+        cycle: int,
+        rng: random.Random,
+    ) -> dict[str, object]:
+        if cycle % 9 == 0 or rng.random() < 0.25:
+            return dict(LONG_SEQUENCE_HIGH_OPTIONS[model_id])
+        return {}
+
+    def _long_sequence_should_run(
+        self,
+        cycle: int,
+        run_count: int,
+        rng: random.Random,
+    ) -> bool:
+        if run_count < max(LONG_SEQUENCE_OOM_RUNS):
+            return True
+        return cycle % 7 == 0 or rng.random() >= 0.25
+
+    def _long_sequence_run_batch(
+        self,
+        model_id: str,
+        options: dict[str, object],
+        cycle: int,
+        run_count: int,
+        inject_oom: bool,
+    ) -> tuple[tuple[str, ...], bool]:
+        provider = self.provider(model_id)
+        run_options = dict(options)
+        if inject_oom:
+            run_options["fake_oom_stage"] = "shape"
+        context = {
+            "provider": provider,
+            "model_id": model_id,
+            "options": options,
+            "run_options": run_options,
+            "cycle": cycle,
+            "run_count": run_count,
+            "inject_oom": inject_oom,
+        }
+        reset_peak_memory()
+        try:
+            results = asyncio.run(provider.run_batch([object()], run_options))
+        except BaseException as exc:
+            return self._long_sequence_handle_run_batch_exception(exc, context)
+
+        self._long_sequence_log_run_batch_success(
+            "long_sequence.run_batch_succeeded", provider, model_id, cycle, run_count
+        )
+        self._long_sequence_export(provider, results[0], model_id, cycle, run_count)
+        return (), False
+
+    def _long_sequence_handle_run_batch_exception(self, exc: BaseException, context):
+        if not looks_like_oom(exc):
+            raise exc.with_traceback(exc.__traceback__)
+        return self._long_sequence_recover_run_batch_oom(exc, context)
+
+    def _long_sequence_recover_run_batch_oom(
+        self,
+        exc: BaseException,
+        context,
+    ) -> tuple[tuple[str, ...], bool]:
+        provider = context["provider"]
+        model_id = context["model_id"]
+        options = context["options"]
+        cycle = context["cycle"]
+        run_count = context["run_count"]
+        self._long_sequence_log_run_batch_oom(exc, context)
+        target_mb = self._device_inference_mb() + LONG_SEQUENCE_OOM_RETRY_BUMP_MB
+        recovery = self.require_manager().handle_inference_oom(
+            model_id,
+            target_mb=target_mb,
+        )
+        self.logger.event(
+            "long_sequence.g2_retry_recovered",
+            cycle=cycle,
+            run_count=run_count,
+            model_id=model_id,
+            requested_target_mb=target_mb,
+            recovery=recovery,
+        )
+        log_snapshot(
+            self.logger,
+            "long_sequence.after_g2_retry_recovered",
+            self.require_manager(),
+            self.require_backend(),
+            cycle=cycle,
+            run_count=run_count,
+        )
+        results = asyncio.run(provider.run_batch([object()], dict(options)))
+        self._long_sequence_log_run_batch_success(
+            "long_sequence.g2_retry_run_batch_succeeded",
+            provider,
+            model_id,
+            cycle,
+            run_count,
+        )
+        self._long_sequence_export(provider, results[0], model_id, cycle, run_count)
+        return recovery.evicted_model_ids, True
+
+    def _long_sequence_log_run_batch_oom(
+        self,
+        exc: BaseException,
+        context,
+    ) -> None:
+        provider = context["provider"]
+        self.logger.exception(
+            "long_sequence.inference_oom_caught",
+            exc,
+            cycle=context["cycle"],
+            run_count=context["run_count"],
+            model_id=context["model_id"],
+            injected_oom=context["inject_oom"],
+            options=context["run_options"],
+            stage_stats=provider.last_run_stats,
+        )
+
+    def _long_sequence_log_run_batch_success(
+        self,
+        event_name: str,
+        provider,
+        model_id: str,
+        cycle: int,
+        run_count: int,
+    ) -> None:
+        self.logger.event(
+            event_name,
+            cycle=cycle,
+            run_count=run_count,
+            model_id=model_id,
+            stage_stats=provider.last_run_stats,
+        )
+
+    def _long_sequence_export(
+        self,
+        provider,
+        result,
+        model_id: str,
+        cycle: int,
+        run_count: int,
+    ) -> None:
+        provider.export_glb(
+            result,
+            self.output_dir
+            / f"long-sequence-c{cycle:02d}-r{run_count:02d}-{model_id}.glb",
+            {},
+        )
+        log_snapshot(
+            self.logger,
+            "long_sequence.after_export",
+            self.require_manager(),
+            self.require_backend(),
+            cycle=cycle,
+            run_count=run_count,
+            model_id=model_id,
+            stage_stats=provider.last_run_stats,
+        )
+
+    def _long_sequence_release_and_flush(self, model_id: str, label: str) -> None:
+        self.release(model_id, label)
+        provider = self.require_manager()._models.get(model_id)  # noqa: SLF001
+        provider_flush = getattr(provider, "_flush_cuda", None)
+        if callable(provider_flush):
+            provider_flush()
+            flush_method = "provider._flush_cuda"
+        else:
+            flush_cuda(int(self.device_id))
+            flush_method = "runner.flush_cuda"
+        self.logger.event(
+            "long_sequence.caller_side_empty_cuda_cache",
+            task=label,
+            model_id=model_id,
+            flush_method=flush_method,
+        )
+        log_snapshot(
+            self.logger,
+            "long_sequence.after_release_flush",
+            self.require_manager(),
+            self.require_backend(),
+            task=label,
+            model_id=model_id,
+        )
+
+    def _long_sequence_assert_drift(
+        self,
+        cycle: int,
+        drift_history: dict[str, list[int]],
+    ) -> None:
+        probes = self.require_manager().refresh_probes()
+        for probe in probes:
+            abs_drift = abs(probe.drift_mb)
+            history = drift_history.setdefault(probe.device_id, [])
+            history.append(abs_drift)
+            window = history[-3:]
+            span = max(window) - min(window)
+            self._long_sequence_assert_probe_drift(cycle, probe, abs_drift, span)
+        self.logger.event(
+            "long_sequence.drift_checkpoint",
+            cycle=cycle,
+            threshold_mb=LONG_SEQUENCE_DRIFT_THRESHOLD_MB,
+            probes=probes,
+            drift_history=drift_history,
+        )
+
+    def _long_sequence_assert_probe_drift(
+        self,
+        cycle: int,
+        probe,
+        abs_drift: int,
+        window_span: int,
+    ) -> None:
+        self._assert_live(
+            f"long_sequence.cycle_{cycle:02d}.drift_within_threshold",
+            abs_drift <= LONG_SEQUENCE_DRIFT_THRESHOLD_MB
+            and window_span <= LONG_SEQUENCE_DRIFT_THRESHOLD_MB,
+            threshold_mb=LONG_SEQUENCE_DRIFT_THRESHOLD_MB,
+            abs_drift_mb=abs_drift,
+            window_span_mb=window_span,
+            probe=probe,
+        )
+
+    def _long_sequence_assert_final_state(
+        self,
+        *,
+        cycle_records: list[dict[str, object]],
+        evict_events: list[dict[str, object]],
+        oom_events: list[dict[str, object]],
+        drift_history: dict[str, list[int]],
+    ) -> None:
+        state = self._long_sequence_final_state_data(drift_history)
+        manager = state["manager"]
+        self._assert_live(
+            "long_sequence.triggered_g2_retry",
+            bool(oom_events),
+            oom_events=oom_events,
+        )
+        self._assert_live(
+            "long_sequence.triggered_eviction",
+            bool(evict_events),
+            evict_events=evict_events,
+        )
+        self._assert_live(
+            "long_sequence.final_inference_zero",
+            all(device.inference_mb == 0 for device in state["devices"]),
+            devices=state["devices"],
+        )
+        self._long_sequence_assert_final_weights(state)
+        self.logger.event(
+            "long_sequence.conclusion",
+            cycles=LONG_SEQUENCE_CYCLES,
+            seed=LONG_SEQUENCE_SEED,
+            drift_threshold_mb=LONG_SEQUENCE_DRIFT_THRESHOLD_MB,
+            max_abs_drift_mb=state["max_abs_drift_mb"],
+            cycle_records=cycle_records,
+            evict_events=evict_events,
+            oom_events=oom_events,
+            devices=state["devices"],
+            residencies=state["residencies"],
+            active_model_ids=manager.active_model_ids,
+            backend_loaded_weights=state["backend_loaded_weights"],
+        )
+
+    def _long_sequence_final_state_data(
+        self,
+        drift_history: dict[str, list[int]],
+    ) -> dict[str, object]:
+        manager = self.require_manager()
+        backend = self.require_backend()
+        residencies = manager.residencies
+        loaded_weight_by_model = {
+            model_id: self.calculator.vram_demand(model_id, {}).weight_mb
+            for model_id in sorted(backend.loaded_weights)
+        }
+        max_abs_drift_mb = max(
+            (value for values in drift_history.values() for value in values),
+            default=0,
+        )
+        resident_weight_mb = sum(residency.weight_mb for residency in residencies)
+        return {
+            "manager": manager,
+            "devices": manager.devices,
+            "residencies": residencies,
+            "backend_loaded_weights": sorted(backend.loaded_weights),
+            "backend_loaded_weight_set": set(backend.loaded_weights),
+            "loaded_weight_by_model": loaded_weight_by_model,
+            "loaded_weight_mb": sum(loaded_weight_by_model.values()),
+            "resident_weight_mb": resident_weight_mb,
+            "max_abs_drift_mb": max_abs_drift_mb,
+        }
+
+    def _long_sequence_assert_final_weights(self, state: dict[str, object]) -> None:
+        manager = state["manager"]
+        residencies = state["residencies"]
+        self._assert_live(
+            "long_sequence.final_active_empty",
+            manager.active_model_ids == (),
+            active_model_ids=manager.active_model_ids,
+        )
+        self._assert_live(
+            "long_sequence.final_weight_ledger_matches_backend",
+            state["resident_weight_mb"] == state["loaded_weight_mb"]
+            and {residency.model_id for residency in residencies}
+            == state["backend_loaded_weight_set"],
+            residencies=residencies,
+            backend_loaded_weights=state["backend_loaded_weights"],
+            loaded_weight_by_model=state["loaded_weight_by_model"],
+            resident_weight_mb=state["resident_weight_mb"],
+            loaded_weight_mb=state["loaded_weight_mb"],
+        )
+
     def _device_inference_mb(self) -> int:
         return self.require_manager().devices[0].inference_mb
 
@@ -565,4 +1088,5 @@ ALL_SCENARIOS = [
     "account_drift_real_overrun",
     "weight_load_oom_recovery",
     "weight_load_retry_also_oom",
+    "long_sequence_ledger_drift",
 ]

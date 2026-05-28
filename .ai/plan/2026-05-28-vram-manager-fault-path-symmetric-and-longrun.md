@@ -1,7 +1,7 @@
 # VRAM 管理器 — weight-load OOM 对称 fault path + 长序列账本一致性
 
 Date: 2026-05-28
-Status: in-progress
+Status: done
 Branch: feat/vram-manager-redesign
 
 ## Goal
@@ -99,3 +99,28 @@ Branch: feat/vram-manager-redesign
 - 同分支已 done:M1+M2 (dfdf3cb) / M3 G2 (2534d7c) / M2 AC4 G1-G3-G5 (076c126)
 - 工作树有 design-docs-alignment plan 的残留(`.ai/decisions.md` 等),本轮严格 selective `git add`,不混入
 - 增量推进:M1 改生产 → M2 验证 weight-load 路径 → M3 验证长序列 → M4 收尾。每 milestone Orchestrator 验收
+
+## Summary
+
+VRAM `ResidentManager` 的 OOM fault path 在 inference(G2,前序 commit 2534d7c)和 weight-load(本 plan M1+M2, commit 6a51f6e)两条路径上对称落地:一次 manager 内自愈机会(`empty_cache + evict_idle_peers + retry`),救不了再 rollback + 抛让 caller 兜底。M3 新增 60 cycle 长序列 live scenario,在 Docker 隔离真跑下证明账本不漂移(drift=0/阈值 80MB)、release 全部完成后归零。13 个旧 scenario + 1 个新 scenario 全套 Docker 真跑 exit=0,pytest 67 passed,ruff 通过,依赖零改动。
+
+## Key Decisions
+
+- **max_retries=1 hardcoded** 两条 fault path 都用 1 次自愈,deploy 阶段视真实 OOM 频次决定是否转配置项;转配置必须 scheduler.py + manager.py 同步,不能只动一条
+- **Long-sequence OOM catch 用 `looks_like_oom(exc)`** 兼容注入 OOM 和真 CUDA OOM。Worker 在 M3 真跑中发现 caching allocator 状态会让随机 cycle 真撞 OOM,只接注入会让 scenario flaky;改后 3 次真 CUDA OOM (cycle 23/32/48 hunyuan3d) 全部走通 G2 retry,等于免费多覆盖一条路径
+- **Cancel 机制** 跟真实 provider 接入耦合,留 deploy 阶段另开 plan;manager 侧 API 草案由 design-docs-alignment plan 写进 `.ai/vram-management-design.md §11`
+- **Probe 失败降级** 阈值待 deploy 真撞才能定,当前 manager probe 单点失败直接抛、caller 兜底
+
+## Changes
+
+- `cubie/vram/manager/scheduler.py` `_execute_decision` 内化 weight-load OOM fault path(M1, commit 6a51f6e):catch `BackendOOMError` → `_empty_cache + _evict_idle_peers_on_device + retry load_weight + retry allocate_inference` → 仍失败才 `_rollback_execution` + 抛 `ResidentManagerExecutionError`(`__cause__` 是第二次 OOM)
+- `cubie/vram/manager/live/runner.py` 新增 3 个 live scenario(M2 commit 6a51f6e: `scenario_weight_load_oom_recovery` + `scenario_weight_load_retry_also_oom`;M3 本轮: `scenario_long_sequence_ledger_drift` 60 cycle + drift 断言 + 复刻 `gpu_stage.py:50` caller-side `empty_cuda_cache()`),全部注册进 `ALL_SCENARIOS`
+- M3 三个超大函数后续 in-place 拆分:`scenario_long_sequence_ledger_drift` 117→20、`_long_sequence_run_batch` 69→31、`_long_sequence_assert_final_state` 67→40;新增 16 个 helper(`_long_sequence_*`),review.py 总告警 60→44,行为零变化(baseline `.ai/tmp/live-runs-m3-all-14/*.jsonl` vs 新跑 `.ai/tmp/live-runs-m3-refactor-all/*.jsonl` 归一化后 `normalized_jsonl_equal=true`)
+- Docker 隔离全套 14 scenarios 真跑 exit=0,日志路径 `.ai/tmp/live-runs-m3-all-14/live-real-run-20260528-084227.jsonl`(含 `runner.done` + 31 条 long_sequence 事件)
+- 验证:`uv run python -m pytest tests/vram -q` → 67 passed / 31 skipped;`uv run ruff check .` → All checks passed;`pyproject.toml` / `uv.lock` 零改动
+
+## Notes (后续)
+
+- `cubie/vram/manager/live/runner.py` 现 1092 行(pre-M3 568 → M3 first pass 958 → refactor 后 1092),远超 AGENTS.md 500 行架构师阈值;**留待功能完善后做一次代码整理**(用户决策:test harness 文件超阈值跟生产文件超阈值不是一个量级,先把功能做完整再拆 module)。候选方案:long-sequence 整族(主 scenario + 16 helper + `LONG_SEQUENCE_*` 常量)挪到 `cubie/vram/manager/live/scenarios/long_sequence.py`
+- 工作树仍有 design-docs-alignment plan 残留(`.ai/decisions.md` / `.ai/snapshot.md` / `.ai/troubleshooting.md` / `.ai/vram-management-design.md` / `README.md` / `docs/PLAN.md` / `docs/vram-management.md` 改动 + 未追踪 `.ai/plan/2026-05-26-design-docs-alignment.md` + 删除 `docs/PLAN.bak.md`),由 design-docs-alignment plan 另行 commit
+- 同分支已 done(按时间):dfdf3cb (M1+M2 live runner) → 2534d7c (M3 G2 inference OOM) → 076c126 (M2 AC4 G1-G3-G5) → 6a51f6e (本 plan M1+M2 weight-load OOM) → 本 commit (M3 long-sequence + M4)
