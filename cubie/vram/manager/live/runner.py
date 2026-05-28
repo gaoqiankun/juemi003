@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import threading
 
+from cubie.vram.manager.backend import BackendOOMError
+from cubie.vram.manager.scheduler import ResidentManagerExecutionError
 from cubie.vram.manager.types import DecisionKind
 
 from .flow import LiveFlowHarness, looks_like_oom
@@ -424,6 +426,108 @@ class LiveRealFlowRunner(LiveFlowHarness):
             ),
         )
 
+    def scenario_weight_load_oom_recovery(self) -> None:
+        self.new_manager("weight_load_oom_recovery")
+        self.run_task(TRELLIS, {}, "weight_oom.seed_idle_peer")
+        self._arm_weight_load_oom(STEP1, 8_192, release_after_oom=True)
+        result = self.acquire(STEP1, {}, "weight_oom.acquire_step1")
+        self._assert_live("weight_oom.accepted_after_retry", result.accepted)
+        calls = self.require_backend().calls
+        load_calls = [call for call in calls if call.startswith(f"load:{STEP1}:")]
+        self._assert_live(
+            "fault_path_evicted",
+            f"release-weight:{TRELLIS}" in calls,
+            calls=calls,
+        )
+        self.logger.event("fault_path_evicted", evicted_model_ids=[TRELLIS])
+        self._assert_live("retry_load_succeeded", len(load_calls) == 2, calls=calls)
+        self.logger.event("retry_load_succeeded", load_calls=load_calls)
+        try:
+            provider = self.provider(STEP1)
+            asyncio.run(provider.run_batch([object()], {}))
+            self.logger.event("run_batch_succeeded", stage_stats=provider.last_run_stats)
+        finally:
+            self.release(STEP1, "weight_oom.release_step1")
+
+    def scenario_weight_load_retry_also_oom(self) -> None:
+        self.new_manager("weight_load_retry_also_oom")
+        baseline_external_mb = self.require_manager().devices[0].external_mb
+        pressure = self._arm_weight_load_oom(STEP1, 10_240, release_after_oom=False)
+        try:
+            try:
+                self.acquire(STEP1, {}, "weight_retry.acquire_step1")
+            except ResidentManagerExecutionError as exc:
+                self.logger.exception(
+                    "retry_also_oom_caught",
+                    exc,
+                    cause_type=exc.__cause__.__class__.__name__
+                    if exc.__cause__ is not None
+                    else None,
+                )
+                self._assert_live(
+                    "retry_also_oom.backend_oom_cause",
+                    isinstance(exc.__cause__, BackendOOMError),
+                )
+            else:
+                raise AssertionError("expected ResidentManagerExecutionError")
+            manager = self.require_manager()
+            self._assert_live(
+                "retry_also_oom_state_consistent",
+                manager.active_model_ids == ()
+                and manager.residencies == ()
+                and manager.devices[0].inference_mb == 0
+                and manager.devices[0].external_mb == baseline_external_mb
+                and not manager._models,  # noqa: SLF001
+            )
+            self.logger.event("retry_also_oom_state_consistent")
+        finally:
+            pressure.clear()
+            flush_cuda()
+        result = self.acquire(TRELLIS, {}, "weight_retry.followup_acquire")
+        self._assert_live("retry_also_oom_followup_succeeded", result.accepted)
+        self.release(TRELLIS, "weight_retry.followup_release")
+
+    def _arm_weight_load_oom(
+        self, model_id: str, pressure_mb: int, *, release_after_oom: bool
+    ) -> list[object]:
+        backend = self.require_backend()
+        original = backend.load_weight
+        pressure: list[object] = []
+        armed = True
+
+        def load_weight(current_model_id, device_id, weight_mb, payload=None):
+            nonlocal armed
+            if armed and current_model_id == model_id:
+                armed = False
+                import torch
+
+                pressure.append(
+                    torch.empty(
+                        pressure_mb * 1024 * 1024,
+                        dtype=torch.uint8,
+                        device=f"cuda:{device_id}",
+                    )
+                )
+                pressure[0].fill_(1)
+                torch.cuda.synchronize(int(device_id))
+                try:
+                    return original(current_model_id, device_id, weight_mb, payload)
+                except BackendOOMError as exc:
+                    self.logger.exception(
+                        "weight_load_oom_caught",
+                        exc,
+                        model_id=model_id,
+                        pressure_mb=pressure_mb,
+                    )
+                    if release_after_oom:
+                        pressure.clear()
+                        flush_cuda(int(device_id))
+                    raise
+            return original(current_model_id, device_id, weight_mb, payload)
+
+        backend.load_weight = load_weight
+        return pressure
+
     def _device_inference_mb(self) -> int:
         return self.require_manager().devices[0].inference_mb
 
@@ -459,4 +563,6 @@ ALL_SCENARIOS = [
     "weight_inference_window_split",
     "export_window_ledger",
     "account_drift_real_overrun",
+    "weight_load_oom_recovery",
+    "weight_load_retry_also_oom",
 ]
