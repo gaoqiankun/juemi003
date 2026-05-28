@@ -215,11 +215,21 @@ class ResidentManager:
         try:
             for residency in self._evicted_residencies(decision):
                 self._backend.release_weight(residency.model_id)
+                # Mirror real ModelWorker.unload: the pipeline object reference
+                # is dropped so the evicted model leaves host RAM too. Without
+                # this pop the scheduler held the .to("cpu") fall-back forever
+                # and host RSS grew without bound across evictions.
+                self._models.pop(residency.model_id, None)
                 released.append(residency)
 
             current = self._resident(request.model_id)
             if current is not None and current.device_id != target:
                 self._backend.release_weight(request.model_id)
+                # Migrating across devices drops the previous resident; the new
+                # device gets a fresh payload below (matches real-flow
+                # ``from_pretrained`` re-load semantics).
+                self._models.pop(request.model_id, None)
+                requester_payload = self._model_payload(request.model_id)
                 released.append(current)
 
             if current is None or current.device_id != target:
@@ -254,12 +264,17 @@ class ResidentManager:
             self._backend.release_inference(inference.allocation_id)
         if loaded_requester:
             self._backend.release_weight(request.model_id)
+            self._models.pop(request.model_id, None)
         for residency in reversed(released):
+            # Evicted/migrated peers were popped from _models above; recreate
+            # via factory so rollback reloads a fresh payload (real flow would
+            # re-run ``from_pretrained`` here).
+            payload = self._model_payload(residency.model_id)
             self._backend.load_weight(
                 residency.model_id,
                 residency.device_id,
                 residency.weight_mb,
-                payload=self._models.get(residency.model_id),
+                payload=payload,
             )
 
     def _model_payload(self, model_id: str) -> object | None:

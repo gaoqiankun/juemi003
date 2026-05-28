@@ -34,7 +34,6 @@ _BYTES_PER_MB = 1024 * 1024
 class _HeldAllocation:
     handle: BackendAllocation
     payload: object | None
-    release_to_cpu: bool
 
 
 class CudaBackend:
@@ -146,10 +145,8 @@ class CudaBackend:
             with torch.cuda.device(index):
                 if payload is None:
                     resident = _allocate_placeholder(torch, requested_mb)
-                    release_to_cpu = False
                 else:
                     resident = _move_payload_to_cuda(torch, payload, index)
-                    release_to_cpu = True
                 torch.cuda.synchronize(index)
         except RuntimeError as exc:
             if "out of memory" in str(exc).lower():
@@ -160,15 +157,18 @@ class CudaBackend:
                     f"on device {index}"
                 ) from exc
             raise
-        return _HeldAllocation(handle, resident, release_to_cpu)
+        return _HeldAllocation(handle, resident)
 
     def _release_held(self, held: _HeldAllocation) -> None:
+        # Real provider eviction destroys the model object (pipelines dropped,
+        # gc + empty_cache; next acquire re-runs from_pretrained → safetensors
+        # mmap → reclaimable page cache). The previous .to("cpu") fall-back
+        # promoted GPU weight into host RAM, and with the scheduler retaining
+        # references in _models the host RSS grew without bound on each evict
+        # — that triggered the kernel global OOM that took down the agent.
+        # Drop the payload reference and let CUDA reclaim immediately.
         torch = _import_torch()
         index = self._device_index(held.handle.device_id, torch)
-        if held.release_to_cpu and held.payload is not None:
-            mover = getattr(held.payload, "to", None)
-            if callable(mover):
-                mover("cpu")
         held.payload = None
         _flush_cuda_cache(torch, index)
 
