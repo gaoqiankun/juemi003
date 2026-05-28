@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from cubie.vram.manager.backend import Backend, BackendAllocation, BackendError
@@ -14,6 +14,8 @@ from cubie.vram.manager.types import (
     ModelResidency,
     PlacementDecision,
     ProviderDemand,
+    ResidencyState,
+    normalize_mb,
     normalize_model_id,
 )
 
@@ -44,9 +46,22 @@ class AcquireResult:
 
 
 @dataclass(frozen=True, slots=True)
+class OOMRecoveryResult:
+    model_id: str
+    device_id: str
+    previous_inference_mb: int
+    target_inference_mb: int
+    previous_allocation_id: str
+    inference_allocation_id: str
+    evicted_model_ids: tuple[str, ...]
+    probes: tuple[DeviceProbe, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _ActiveInference:
     allocation_id: str
     inference_mb: int
+    oom_retry_used: bool = False
 
 
 class ActiveLeaseError(RuntimeError):
@@ -151,6 +166,100 @@ class ResidentManager:
             self._replace_state(devices, residencies)
             self.refresh_probes()
             return True
+
+    def handle_inference_oom(
+        self,
+        model_id: str,
+        *,
+        target_mb: int | None = None,
+        bump_factor: float = 1.5,
+    ) -> OOMRecoveryResult:
+        """Prepare one retry after runtime inference OOM."""
+
+        model_key = normalize_model_id(model_id)
+        with self._lock:
+            active = self._active.get(model_key)
+            if active is None:
+                raise ActiveLeaseError(
+                    f"model {model_key!r} has no active inference lease"
+                )
+            if active.oom_retry_used:
+                raise ResidentManagerExecutionError(
+                    f"model {model_key!r} already used its inference OOM retry"
+                )
+
+            residency = self._resident(model_key)
+            if residency is None:
+                raise ResidentManagerExecutionError(
+                    f"model {model_key!r} has no resident weight to retry"
+                )
+
+            self.refresh_probes()
+            device_id = residency.device_id
+            current_inference_mb = normalize_mb(active.inference_mb, minimum=0)
+            if target_mb is None:
+                factor = bump_factor if bump_factor > 1.0 else 1.5
+                target = max(
+                    int(round(current_inference_mb * factor)),
+                    current_inference_mb + 1 if current_inference_mb > 0 else 1,
+                )
+            else:
+                target = normalize_mb(target_mb, minimum=0)
+            self._empty_cache(device_id)
+            evicted = self._evict_idle_peers_on_device(
+                device_id=device_id,
+                requester_model_id=model_key,
+            )
+            previous_allocation_id = active.allocation_id
+            self._backend.release_inference(previous_allocation_id)
+
+            try:
+                inference = self._backend.allocate_inference(
+                    model_key,
+                    device_id,
+                    target,
+                )
+            except BackendError as exc:
+                self._active.pop(model_key, None)
+                self._tick += 1
+                self._replace_active_inference_state(
+                    model_id=model_key,
+                    device_id=device_id,
+                    previous_inference_mb=active.inference_mb,
+                    next_inference_mb=0,
+                    residency_state=ResidencyState.RESIDENT_IDLE,
+                    tick=self._tick,
+                )
+                self.refresh_probes()
+                raise ResidentManagerExecutionError(
+                    "backend failed while recovering inference OOM "
+                    f"for {model_key!r}"
+                ) from exc
+
+            self._tick += 1
+            self._active[model_key] = _ActiveInference(
+                inference.allocation_id,
+                target,
+                oom_retry_used=True,
+            )
+            self._replace_active_inference_state(
+                model_id=model_key,
+                device_id=device_id,
+                previous_inference_mb=active.inference_mb,
+                next_inference_mb=target,
+                residency_state=ResidencyState.RESIDENT_BUSY,
+                tick=self._tick,
+            )
+            return OOMRecoveryResult(
+                model_id=model_key,
+                device_id=device_id,
+                previous_inference_mb=active.inference_mb,
+                target_inference_mb=target,
+                previous_allocation_id=previous_allocation_id,
+                inference_allocation_id=inference.allocation_id,
+                evicted_model_ids=evicted,
+                probes=self.refresh_probes(),
+            )
 
     def refresh_probes(self) -> tuple[DeviceProbe, ...]:
         with self._lock:
@@ -303,6 +412,72 @@ class ResidentManager:
             if residency.model_id == model_key and residency.state.is_resident:
                 return residency
         return None
+
+    def _empty_cache(self, device_id: str) -> None:
+        empty_cache = getattr(self._backend, "empty_cache", None)
+        if callable(empty_cache):
+            empty_cache(device_id)
+
+    def _evict_idle_peers_on_device(
+        self,
+        *,
+        device_id: str,
+        requester_model_id: str,
+    ) -> tuple[str, ...]:
+        idle = [
+            residency
+            for residency in self._residencies
+            if residency.device_id == device_id
+            and residency.model_id != requester_model_id
+            and residency.state is ResidencyState.RESIDENT_IDLE
+        ]
+        idle.sort(key=lambda residency: (residency.last_used_tick, residency.model_id))
+        evicted: list[str] = []
+        for residency in idle:
+            self._backend.release_weight(residency.model_id)
+            self._models.pop(residency.model_id, None)
+            evicted.append(residency.model_id)
+
+        if evicted:
+            evicted_set = set(evicted)
+            self._residencies = [
+                residency
+                for residency in self._residencies
+                if not (
+                    residency.device_id == device_id
+                    and residency.model_id in evicted_set
+                )
+            ]
+        return tuple(evicted)
+
+    def _replace_active_inference_state(
+        self,
+        *,
+        model_id: str,
+        device_id: str,
+        previous_inference_mb: int,
+        next_inference_mb: int,
+        residency_state: ResidencyState,
+        tick: int,
+    ) -> None:
+        self._devices = {
+            current_device_id: replace(
+                device,
+                inference_mb=max(
+                    device.inference_mb - previous_inference_mb + next_inference_mb,
+                    0,
+                ),
+            )
+            if current_device_id == device_id
+            else device
+            for current_device_id, device in self._devices.items()
+        }
+        self._residencies = [
+            replace(residency, state=residency_state, last_used_tick=tick)
+            if residency.model_id == model_id and residency.device_id == device_id
+            else residency
+            for residency in self._residencies
+        ]
 
     def _replace_state(
         self,

@@ -122,3 +122,6 @@ class Backend(Protocol):
 
     def release_inference(self, allocation_id: str) -> None:
         """Release a physical inference working set."""
+
+    def empty_cache(self, device_id: str) -> None:
+        """Release backend-owned cached CUDA memory for ``device_id``."""

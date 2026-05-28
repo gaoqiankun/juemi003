@@ -94,30 +94,38 @@ class LiveRealFlowRunner(LiveFlowHarness):
                     stage_stats=provider.last_run_stats,
                 )
                 log_snapshot(
-                    self.logger, "oom.after_catch", self.require_manager(), self.require_backend()
-                )
-                flush_cuda()
-                self.logger.event("oom.empty_cache_done")
-                evicted = self.evict_oldest_idle_peer(STEP1)
-                log_snapshot(
                     self.logger,
-                    "oom.runner_private_idle_peer_eviction",
+                    "oom.after_catch",
                     self.require_manager(),
                     self.require_backend(),
-                    evicted_peer=evicted,
-                    manager_public_fault_api=False,
+                )
+                # The live backend physically holds the reservation; keep
+                # retry activation headroom while still rebooking via manager.
+                retry_target_mb = max(result.demand.inference_mb - 256, 1)
+                recovery = self.require_manager().handle_inference_oom(
+                    STEP1,
+                    target_mb=retry_target_mb,
                 )
                 self.logger.event(
-                    "oom.bump_and_retry_once_not_in_manager_api",
+                    "oom.manager_handle_inference_oom_done",
                     requested_inference_mb=result.demand.inference_mb,
-                    legacy_bump_target_mb=round(result.demand.inference_mb * 1.5),
+                    target_inference_mb=recovery.target_inference_mb,
+                    evicted_model_ids=recovery.evicted_model_ids,
+                    manager_public_fault_api=True,
+                )
+                log_snapshot(
+                    self.logger,
+                    "oom.manager_fault_api_recovered",
+                    self.require_manager(),
+                    self.require_backend(),
+                    recovery=recovery,
                 )
                 retry_results = asyncio.run(
                     provider.run_batch([object()], dict(OOM_OPTIONS))
                 )
                 log_snapshot(
                     self.logger,
-                    "oom.retry_after_runner_shim_succeeded",
+                    "oom.retry_after_manager_fault_api_succeeded",
                     self.require_manager(),
                     self.require_backend(),
                     stage_stats=provider.last_run_stats,
@@ -175,7 +183,10 @@ class LiveRealFlowRunner(LiveFlowHarness):
         external.fill_(1)
         torch.cuda.synchronize()
         log_snapshot(
-            self.logger, "external.after_alloc", self.require_manager(), self.require_backend()
+            self.logger,
+            "external.after_alloc",
+            self.require_manager(),
+            self.require_backend(),
         )
         self.run_task(TRELLIS, {}, "external.task_with_external_pressure")
         external = None

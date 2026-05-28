@@ -5,7 +5,7 @@ import time
 
 from cubie.vram.manager.backend import BackendAllocation, BackendDevice, BackendMemory
 from cubie.vram.manager.cuda_backend import CudaBackend
-from cubie.vram.manager.types import normalize_model_id
+from cubie.vram.manager.types import normalize_device_id, normalize_model_id
 
 
 class TracingCudaBackend:
@@ -86,6 +86,11 @@ class TracingCudaBackend:
         self.calls.append(f"release-inference:{allocation_id}")
         self.delegate.release_inference(allocation_id)
         self.active_inference.discard(allocation_id)
+
+    def empty_cache(self, device_id: str) -> None:
+        normalized_device = normalize_device_id(device_id)
+        self.calls.append(f"empty-cache:{normalized_device}")
+        self.delegate.empty_cache(normalized_device)
 
     def _enter_write(self) -> None:
         with self._lock:

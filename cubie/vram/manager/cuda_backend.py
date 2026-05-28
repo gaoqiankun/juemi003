@@ -133,6 +133,11 @@ class CudaBackend:
         if held is not None:
             self._release_held(held)
 
+    def empty_cache(self, device_id: str) -> None:
+        torch = _import_torch()
+        index = self._device_index(device_id, torch)
+        _flush_cuda_cache(torch, index)
+
     def _allocate(
         self,
         handle: BackendAllocation,

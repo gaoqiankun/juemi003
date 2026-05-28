@@ -63,8 +63,16 @@ class _FakeBackend:
 
     def memory_info(self, device_id: str) -> BackendMemory:
         used = self.external_mb
-        used += sum(mb for current_device, mb, _ in self.weights.values() if current_device == device_id)
-        used += sum(mb for _, current_device, mb in self.inference.values() if current_device == device_id)
+        used += sum(
+            mb
+            for current_device, mb, _ in self.weights.values()
+            if current_device == device_id
+        )
+        used += sum(
+            mb
+            for _, current_device, mb in self.inference.values()
+            if current_device == device_id
+        )
         return BackendMemory(device_id, max(self.total_mb - used, 0), self.total_mb)
 
     def load_weight(
@@ -124,6 +132,9 @@ class _FakeBackend:
     def release_inference(self, allocation_id: str) -> None:
         self.calls.append(f"release-inference:{allocation_id}")
         self.inference.pop(allocation_id, None)
+
+    def empty_cache(self, device_id: str) -> None:
+        self.calls.append(f"empty-cache:{device_id}")
 
     def _enter_backend_write(self) -> None:
         with self._counter_lock:
@@ -229,6 +240,69 @@ def test_backend_oom_does_not_apply_decision_and_rolls_back_physical_work() -> N
     assert [(r.model_id, r.state) for r in manager.residencies] == [
         ("a", ResidencyState.RESIDENT_IDLE)
     ]
+
+
+def test_handle_inference_oom_evicts_idle_peers_and_rebooks_once() -> None:
+    backend = _FakeBackend(total_mb=140)
+    manager, _ = _manager(backend, {"a": _Demand(40, 10), "b": _Demand(50, 20)})
+    assert manager.acquire("a", {}).accepted
+    assert manager.release("a") is True
+    result = manager.acquire("b", {})
+    assert result.accepted
+
+    recovery = manager.handle_inference_oom("b")
+
+    assert recovery.previous_inference_mb == 20
+    assert recovery.target_inference_mb == 30
+    assert recovery.previous_allocation_id == result.inference_allocation_id
+    assert recovery.inference_allocation_id != result.inference_allocation_id
+    assert recovery.evicted_model_ids == ("a",)
+    assert "a" not in backend.weights
+    assert set(backend.inference) == {recovery.inference_allocation_id}
+    assert manager.devices[0].inference_mb == 30
+    assert manager.active_model_ids == ("b",)
+    assert [(r.model_id, r.state) for r in manager.residencies] == [
+        ("b", ResidencyState.RESIDENT_BUSY)
+    ]
+    assert backend.calls.index("empty-cache:0") < backend.calls.index(
+        "release-weight:a"
+    )
+    assert backend.calls.index("release-weight:a") < backend.calls.index(
+        f"release-inference:{result.inference_allocation_id}"
+    )
+    assert backend.calls.index(
+        f"release-inference:{result.inference_allocation_id}"
+    ) < backend.calls.index("inference:b:0:30")
+
+
+def test_handle_inference_oom_failure_cleans_active_lease() -> None:
+    backend = _FakeBackend(total_mb=100)
+    manager, _ = _manager(backend, {"b": _Demand(30, 20)})
+    assert manager.acquire("b", {}).accepted
+    backend.fail_inference_for.add("b")
+
+    with pytest.raises(ResidentManagerExecutionError) as exc_info:
+        manager.handle_inference_oom("b")
+
+    assert isinstance(exc_info.value.__cause__, BackendOOMError)
+    assert manager.active_model_ids == ()
+    assert backend.inference == {}
+    assert manager.devices[0].inference_mb == 0
+    assert [(r.model_id, r.state) for r in manager.residencies] == [
+        ("b", ResidencyState.RESIDENT_IDLE)
+    ]
+    assert "b" in backend.weights
+    assert manager.release("b") is False
+
+
+def test_handle_inference_oom_rejects_second_retry_for_same_lease() -> None:
+    backend = _FakeBackend(total_mb=100)
+    manager, _ = _manager(backend, {"b": _Demand(30, 20)})
+    assert manager.acquire("b", {}).accepted
+    manager.handle_inference_oom("b", target_mb=25)
+
+    with pytest.raises(ResidentManagerExecutionError, match="already used"):
+        manager.handle_inference_oom("b", target_mb=30)
 
 
 def test_probe_refresh_corrects_external_mb_and_exposes_drift() -> None:
