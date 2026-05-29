@@ -164,6 +164,7 @@ def build_app_components(
             allocator=vram_allocator,
             gpu_worker_factory=build_runtime_for_device,
             db_store=model_store,
+            mock_provider_mode=config.is_mock_provider,
         )
 
     model_registry = ModelRegistry(create_model_worker)

@@ -27,6 +27,12 @@ from cubie.vram.manager import (
 )
 from cubie.vram.manager.types import ProviderDemand
 
+from .constants import (
+    SCALED_TRELLIS2_INFERENCE_MB,
+    SCALED_TRELLIS2_TOTAL_MB,
+    SCALED_TRELLIS2_WEIGHT_MB,
+)
+
 # --- fake model demand calculators -----------------------------------------
 
 
@@ -87,7 +93,10 @@ def _registry() -> FakeModelRegistry:
     return FakeModelRegistry(
         {
             "small": FixedFootprintModel(weight_mb=4_000, inference_mb=1_000),
-            "big": FixedFootprintModel(weight_mb=16_000, inference_mb=4_000),
+            "big": FixedFootprintModel(
+                weight_mb=SCALED_TRELLIS2_WEIGHT_MB,
+                inference_mb=SCALED_TRELLIS2_INFERENCE_MB,
+            ),
             "mesh": FaceScaledModel(weight_mb=10_000, base_inference_mb=2_000),
         }
     )
@@ -141,7 +150,9 @@ def test_resident_model_only_needs_inference_room() -> None:
     registry = _registry()
     demand = resolve_demand(registry, "big", {})
     # GPU0 exactly holds big's weight + one inference working set.
-    devices = [DeviceState(device_id="0", total_mb=demand.weight_mb + demand.inference_mb)]
+    devices = [
+        DeviceState(device_id="0", total_mb=demand.weight_mb + demand.inference_mb)
+    ]
     residencies = [
         ModelResidency(
             model_id="big",
@@ -182,11 +193,19 @@ def test_new_model_needs_weight_plus_inference_and_evicts_idle() -> None:
 def test_idle_residency_is_evicted_by_lru_order() -> None:
     devices = [DeviceState(device_id="0", total_mb=30_000)]
     residencies = [
-        ModelResidency("old", "0", 8_000, ResidencyState.RESIDENT_IDLE, last_used_tick=1),
-        ModelResidency("mid", "0", 8_000, ResidencyState.RESIDENT_IDLE, last_used_tick=5),
-        ModelResidency("new0", "0", 8_000, ResidencyState.RESIDENT_IDLE, last_used_tick=9),
+        ModelResidency(
+            "old", "0", 8_000, ResidencyState.RESIDENT_IDLE, last_used_tick=1
+        ),
+        ModelResidency(
+            "mid", "0", 8_000, ResidencyState.RESIDENT_IDLE, last_used_tick=5
+        ),
+        ModelResidency(
+            "new0", "0", 8_000, ResidencyState.RESIDENT_IDLE, last_used_tick=9
+        ),
     ]
-    request = AllocationRequest(model_id="incoming", weight_mb=12_000, inference_mb=2_000)
+    request = AllocationRequest(
+        model_id="incoming", weight_mb=12_000, inference_mb=2_000
+    )
     decision = plan_placement(devices=devices, residencies=residencies, request=request)
     assert decision.kind is DecisionKind.PLACE
     assert decision.evict_model_ids == ("old",)
@@ -196,7 +215,7 @@ def _protected_state(state: ResidencyState) -> ModelResidency:
     return ModelResidency(
         model_id="occupant",
         device_id="0",
-        weight_mb=16_000,
+        weight_mb=SCALED_TRELLIS2_WEIGHT_MB,
         state=state,
     )
 
@@ -209,10 +228,14 @@ def test_non_idle_residency_is_never_evicted() -> None:
         ResidencyState.EVICTING,
     ):
         devices = [
-            DeviceState(device_id="0", total_mb=24_000),
-            DeviceState(device_id="1", total_mb=8_000),
+            DeviceState(device_id="0", total_mb=SCALED_TRELLIS2_TOTAL_MB),
+            DeviceState(device_id="1", total_mb=SCALED_TRELLIS2_TOTAL_MB - 1_000),
         ]
-        request = AllocationRequest(model_id="incoming", weight_mb=16_000, inference_mb=4_000)
+        request = AllocationRequest(
+            model_id="incoming",
+            weight_mb=SCALED_TRELLIS2_WEIGHT_MB,
+            inference_mb=SCALED_TRELLIS2_INFERENCE_MB,
+        )
         decision = plan_placement(
             devices=devices,
             residencies=[_protected_state(state)],
@@ -226,7 +249,9 @@ def test_requesting_model_is_never_evicted_to_make_room_for_itself() -> None:
     # Resident idle "mesh" re-runs; it must not appear in its own eviction set.
     registry = _registry()
     demand = resolve_demand(registry, "mesh", {"face_count": 0})
-    devices = [DeviceState(device_id="0", total_mb=demand.weight_mb + demand.inference_mb)]
+    devices = [
+        DeviceState(device_id="0", total_mb=demand.weight_mb + demand.inference_mb)
+    ]
     residencies = [
         ModelResidency(
             model_id="mesh",
@@ -341,7 +366,7 @@ def test_simulated_workload_never_exceeds_device_capacity() -> None:
 def test_rejected_decision_does_not_mutate_state() -> None:
     registry = _registry()
     # Single small GPU that cannot fit "big" at all -> reject.
-    devices = [DeviceState(device_id="0", total_mb=8_000)]
+    devices = [DeviceState(device_id="0", total_mb=SCALED_TRELLIS2_TOTAL_MB - 1_000)]
     residencies = [
         ModelResidency(
             model_id="small",

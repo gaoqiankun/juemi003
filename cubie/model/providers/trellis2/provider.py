@@ -24,12 +24,16 @@ from cubie.model.providers.manifest import (
     dependency_local_paths,
     require_component_local_path,
 )
+from cubie.model.providers.mock_vram import resolve_mock_vram_mb
 from cubie.vram.cancel import CancelSignal
 
 
 class MockTrellis2Provider:
-    def __init__(self, stage_delay_ms: int = 60) -> None:
+    _PROVIDER_TYPE = "trellis2"
+
+    def __init__(self, stage_delay_ms: int = 60, *, weight_mb: int | None = None, inference_mb: int | None = None) -> None:
         self._stage_delay_seconds = max(stage_delay_ms, 0) / 1000
+        self._weight_mb, self._inference_mb = resolve_mock_vram_mb(self._PROVIDER_TYPE, weight_mb=weight_mb, inference_mb=inference_mb)
 
     @classmethod
     def declared_components(cls) -> frozenset[str]:
@@ -41,20 +45,23 @@ class MockTrellis2Provider:
         manifest: ResolvedManifest,
         *,
         stage_delay_ms: int = 60,
+        weight_mb: int | None = None,
+        inference_mb: int | None = None,
     ) -> "MockTrellis2Provider":
         assert_declared_components_available(cls, manifest)
-        return cls(stage_delay_ms=stage_delay_ms)
+        resolved_weight_mb, resolved_inference_mb = resolve_mock_vram_mb(cls._PROVIDER_TYPE, inference=manifest.inference, weight_mb=weight_mb, inference_mb=inference_mb)
+        return cls(stage_delay_ms=stage_delay_ms, weight_mb=resolved_weight_mb, inference_mb=resolved_inference_mb)
 
     def estimate_weight_vram_mb(self, options: dict[str, Any]) -> int:
         _ = options
-        return 15_000
+        return self._weight_mb
 
     def estimate_inference_vram_mb(self, batch_size: int, options: dict[str, Any]) -> int:
         _ = options
-        return max(
-            max(batch_size, 1) * 20_000 - self.estimate_weight_vram_mb(options),
-            1,
-        )
+        batch_count = max(batch_size, 1)
+        if batch_count == 1:
+            return self._inference_mb
+        return max(batch_count * (self._weight_mb + self._inference_mb) - self._weight_mb, 1)
 
     def estimate_vram_mb(self, batch_size: int, options: dict[str, Any]) -> int:
         return self.estimate_weight_vram_mb(options) + self.estimate_inference_vram_mb(

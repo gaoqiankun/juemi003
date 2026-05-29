@@ -10,13 +10,19 @@ from cubie.model import ModelProviderConfigurationError, ModelStore
 from cubie.model.factory import build_provider, resolve_runtime_manifest
 from cubie.model.gpu.worker_main import WorkerProcessConfig, build_process_provider
 from cubie.model.manifest import manifest_from_json, manifest_to_json
-from cubie.model.providers.hunyuan3d.provider import Hunyuan3DProvider
+from cubie.model.providers.hunyuan3d.provider import (
+    Hunyuan3DProvider,
+    MockHunyuan3DProvider,
+)
 from cubie.model.providers.manifest import (
     builtin_provider_manifest_path,
     load_builtin_provider_manifest,
     manifest_component_ids,
 )
-from cubie.model.providers.step1x3d.provider import Step1X3DProvider
+from cubie.model.providers.step1x3d.provider import (
+    MockStep1X3DProvider,
+    Step1X3DProvider,
+)
 from cubie.model.providers.trellis2.provider import (
     MockTrellis2Provider,
     Trellis2Provider,
@@ -26,6 +32,18 @@ PROVIDER_CLASSES = {
     "trellis2": Trellis2Provider,
     "hunyuan3d": Hunyuan3DProvider,
     "step1x3d": Step1X3DProvider,
+}
+
+MOCK_PROVIDER_CLASSES = {
+    "trellis2": MockTrellis2Provider,
+    "hunyuan3d": MockHunyuan3DProvider,
+    "step1x3d": MockStep1X3DProvider,
+}
+
+MOCK_PROVIDER_EXPECTED_VRAM = {
+    "trellis2": (5_000, 3_000),
+    "hunyuan3d": (3_500, 2_000),
+    "step1x3d": (4_000, 2_500),
 }
 
 
@@ -54,9 +72,7 @@ def test_from_manifest_rejects_provider_manifest_drift() -> None:
     drifted = replace(
         manifest,
         components=tuple(
-            component
-            for component in manifest.components
-            if component.id != "rmbg-2.0"
+            component for component in manifest.components if component.id != "rmbg-2.0"
         ),
     )
 
@@ -64,13 +80,80 @@ def test_from_manifest_rejects_provider_manifest_drift() -> None:
         Trellis2Provider.metadata_only_from_manifest(drifted)
 
 
-def test_mock_trellis2_provider_loads_mock_manifest() -> None:
+@pytest.mark.parametrize("provider_type", sorted(MOCK_PROVIDER_CLASSES))
+def test_mock_provider_loads_scaled_mock_manifest(provider_type: str) -> None:
+    manifest = load_builtin_provider_manifest(provider_type, mock=True)
+    provider_cls = MOCK_PROVIDER_CLASSES[provider_type]
+    expected_weight_mb, expected_inference_mb = MOCK_PROVIDER_EXPECTED_VRAM[
+        provider_type
+    ]
+
+    provider = provider_cls.from_manifest(manifest, stage_delay_ms=0)
+
+    assert isinstance(provider, provider_cls)
+    assert manifest_component_ids(manifest) == provider_cls.declared_components()
+    assert provider.estimate_weight_vram_mb({}) == expected_weight_mb
+    assert provider.estimate_inference_vram_mb(1, {}) == expected_inference_mb
+
+
+def test_mock_trellis2_provider_constructor_overrides_vram() -> None:
+    provider = MockTrellis2Provider(
+        stage_delay_ms=0,
+        weight_mb=12_345,
+        inference_mb=2_345,
+    )
+
+    assert provider.estimate_weight_vram_mb({}) == 12_345
+    assert provider.estimate_inference_vram_mb(1, {}) == 2_345
+
+
+def test_mock_provider_from_manifest_kwargs_override_manifest() -> None:
     manifest = load_builtin_provider_manifest("trellis2", mock=True)
-    provider = MockTrellis2Provider.from_manifest(manifest, stage_delay_ms=0)
+    provider = MockTrellis2Provider.from_manifest(
+        manifest,
+        stage_delay_ms=0,
+        weight_mb=6_000,
+        inference_mb=4_000,
+    )
+
+    assert provider.estimate_weight_vram_mb({}) == 6_000
+    assert provider.estimate_inference_vram_mb(1, {}) == 4_000
+
+
+def test_build_provider_mock_mode_uses_scaled_builtin_default() -> None:
+    manifest = load_builtin_provider_manifest("trellis2")
+
+    provider = build_provider(
+        "trellis2",
+        "mock",
+        "/unused",
+        mock_delay_ms=0,
+        manifest=manifest,
+    )
 
     assert isinstance(provider, MockTrellis2Provider)
-    assert manifest_component_ids(manifest) == MockTrellis2Provider.declared_components()
-    assert provider.estimate_weight_vram_mb({}) == 15_000
+    assert provider.estimate_weight_vram_mb({}) == 5_000
+    assert provider.estimate_inference_vram_mb(1, {}) == 3_000
+
+
+def test_build_provider_mock_mode_env_overrides_vram(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CUBIE_MOCK_TRELLIS2_WEIGHT_MB", "20000")
+    monkeypatch.setenv("CUBIE_MOCK_TRELLIS2_INFERENCE_MB", "1000")
+    manifest = load_builtin_provider_manifest("trellis2")
+
+    provider = build_provider(
+        "trellis2",
+        "mock",
+        "/unused",
+        mock_delay_ms=0,
+        manifest=manifest,
+    )
+
+    assert isinstance(provider, MockTrellis2Provider)
+    assert provider.estimate_weight_vram_mb({}) == 20_000
+    assert provider.estimate_inference_vram_mb(1, {}) == 1_000
 
 
 def test_build_provider_uses_manifest_for_mock_mode() -> None:
@@ -88,7 +171,9 @@ def test_build_provider_uses_manifest_for_mock_mode() -> None:
 
 
 def test_build_provider_real_mode_requires_manifest() -> None:
-    with pytest.raises(ModelProviderConfigurationError, match="requires a resolved manifest"):
+    with pytest.raises(
+        ModelProviderConfigurationError, match="requires a resolved manifest"
+    ):
         build_provider(
             "trellis2",
             "real",
@@ -98,7 +183,9 @@ def test_build_provider_real_mode_requires_manifest() -> None:
 
 
 def test_build_process_provider_requires_manifest() -> None:
-    with pytest.raises(ModelProviderConfigurationError, match="requires a resolved manifest"):
+    with pytest.raises(
+        ModelProviderConfigurationError, match="requires a resolved manifest"
+    ):
         build_process_provider(
             WorkerProcessConfig(
                 provider_name="trellis2",
@@ -149,8 +236,7 @@ def test_runtime_manifest_overlays_main_and_dependency_paths() -> None:
     )
 
     local_paths = {
-        component.id: component.local_path
-        for component in runtime_manifest.components
+        component.id: component.local_path for component in runtime_manifest.components
     }
     assert local_paths["main_weights"] == "/models/step1x3d"
     assert local_paths["birefnet"] == "/deps/birefnet"

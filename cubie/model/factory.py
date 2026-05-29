@@ -18,6 +18,11 @@ from cubie.model.providers.manifest import (
     load_builtin_provider_manifest,
     manifest_with_runtime_paths,
 )
+from cubie.model.providers.mock_vram import (
+    mock_vram_env_overrides,
+    normalize_mock_provider_key,
+    resolve_mock_vram_mb,
+)
 from cubie.model.providers.step1x3d.provider import (
     MockStep1X3DProvider,
     Step1X3DProvider,
@@ -52,9 +57,7 @@ def build_provider(
         return _build_mock_provider(mock_provider_cls, manifest, mock_delay_ms)
     if provider_mode == "real":
         return _build_real_provider(real_provider_cls, manifest)
-    raise ModelProviderConfigurationError(
-        f"unsupported PROVIDER_MODE: {provider_mode}"
-    )
+    raise ModelProviderConfigurationError(f"unsupported PROVIDER_MODE: {provider_mode}")
 
 
 def _provider_classes(provider_name: str):
@@ -70,12 +73,51 @@ def _build_mock_provider(
     manifest: ResolvedManifest | None,
     mock_delay_ms: int,
 ):
+    provider_key = _mock_provider_key(provider_cls)
+    weight_mb, inference_mb = _mock_provider_factory_overrides(
+        provider_key,
+        manifest,
+    )
     if manifest is not None:
         return provider_cls.from_manifest(
             manifest,
             stage_delay_ms=mock_delay_ms,
+            weight_mb=weight_mb,
+            inference_mb=inference_mb,
         )
-    return provider_cls(stage_delay_ms=mock_delay_ms)
+    return provider_cls(
+        stage_delay_ms=mock_delay_ms,
+        weight_mb=weight_mb,
+        inference_mb=inference_mb,
+    )
+
+
+def _mock_provider_key(provider_cls) -> str:
+    provider_type = getattr(provider_cls, "_PROVIDER_TYPE", None)
+    if provider_type is not None:
+        return normalize_mock_provider_key(provider_type)
+    class_name = provider_cls.__name__.removeprefix("Mock").removesuffix("Provider")
+    return normalize_mock_provider_key(class_name)
+
+
+def _mock_provider_factory_overrides(
+    provider_key: str,
+    manifest: ResolvedManifest | None,
+) -> tuple[int | None, int | None]:
+    env_weight_mb, env_inference_mb = mock_vram_env_overrides(provider_key)
+    if (
+        manifest is not None
+        and normalize_mock_provider_key(manifest.id) != provider_key
+    ):
+        return env_weight_mb, env_inference_mb
+
+    mock_manifest = load_builtin_provider_manifest(provider_key, mock=True)
+    return resolve_mock_vram_mb(
+        provider_key,
+        inference=mock_manifest.inference,
+        weight_mb=env_weight_mb,
+        inference_mb=env_inference_mb,
+    )
 
 
 def _build_real_provider(
@@ -172,7 +214,11 @@ async def build_model_runtime(
         normalized_model_name,
     )
 
-    provider_name, provider_model_path, dep_paths = await _load_provider_paths_for_runtime(
+    (
+        provider_name,
+        provider_model_path,
+        dep_paths,
+    ) = await _load_provider_paths_for_runtime(
         model_definition,
         config,
         normalized_model_name,

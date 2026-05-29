@@ -1,0 +1,19 @@
+manifest_version: 1
+id: hunyuan3d-mock
+provider_type: hunyuan3d
+display_name: HunYuan3D-2 Mock
+version: "2.0"
+description: HunYuan3D-2 mock provider manifest with a local stub source
+default_enabled: false
+default_default: false
+components:
+  - id: main_weights
+    source:
+      kind: local
+      path: /tmp/cubie/mock/hunyuan3d
+    target: weights/
+inference:
+  vram_mb: 5500
+  weight_vram_mb: 3500
+  inference_vram_mb: 2000
+dependencies: []

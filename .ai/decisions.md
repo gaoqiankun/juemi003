@@ -5,6 +5,22 @@
 
 ---
 
+## 2026-05-29
+
+- **D-VRAM-4 — Mock 模式下 weight VRAM hint 由 `ModelWorker.apply_mock_provider_vram_estimates` 覆盖 DB 值**(plan: `2026-05-29-vram-cancel-mechanism.md` M0):
+  生产 mock provider 路径下,`ModelStore` 的 `model_definitions` 行历史 manifest
+  `weight_vram_mb=16000`(校准在 A6000 deploy 机)会被 `ModelWorker.load_estimates_from_db`
+  读出,早于 provider 实例化,导致 A4000(14950 MiB free)上 API test 永久
+  `insufficient VRAM`。修法:在 `ModelWorker` 引入 `mock_provider_mode: bool` 标志
+  (由 `cubie.api.app_components.build_app_components` 注入 `config.is_mock_provider`),
+  `load_estimates_from_db` 末尾若 mock 模式则调 `apply_mock_provider_vram_estimates`,
+  按 `provider_type` 从 `cubie/model/providers/mock_vram.py` 的 scaled defaults
+  (trellis2 5000/3000、step1x3d 4000/2500、hunyuan3d 3500/2000)+ `CUBIE_MOCK_<UPPER>_{WEIGHT,INFERENCE}_MB`
+  env 覆盖,二次设置 `self.weight_vram_mb` / `self.inference_vram_mb`。
+  影响:运行时 OOM 场景由 env 触发(无需改 fixture / DB);real 模式路径不受影响
+  (mock_provider_mode=False 时短路)。`cubie/model/store/migrations.py:64` 的历史
+  `SET weight_vram_mb = 16000` 修复 migration **不动**(语义是 DB 数据修复)。
+
 ## 2026-05-26
 
 - **D-VRAM-3 — OOM 自愈不覆盖「请求者自身膨胀」型 OOM(观察,非新决策)**(plan: `2026-05-15-vram-oom-hardening.md` M5):

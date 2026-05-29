@@ -11,6 +11,8 @@ from cubie.vram.manager import (
     resolve_demand,
 )
 
+from .constants import SCALED_TRELLIS2_WEIGHT_MB
+
 
 class _FaceCountModel:
     """A model adapter that owns its option semantics.
@@ -24,7 +26,7 @@ class _FaceCountModel:
         face_count = int(options.get("face_count", 0))
         return ProviderDemand(
             model_id=model_id,
-            weight_mb=16_000,
+            weight_mb=SCALED_TRELLIS2_WEIGHT_MB,
             inference_mb=2_000 + face_count // 1_000,
         )
 
@@ -41,7 +43,7 @@ def test_resolve_demand_maps_model_and_options_to_split_demand() -> None:
     )
     assert isinstance(demand, ProviderDemand)
     assert demand.model_id == "trellis2"  # normalized
-    assert demand.weight_mb == 16_000
+    assert demand.weight_mb == SCALED_TRELLIS2_WEIGHT_MB
     assert demand.inference_mb == 2_050
 
 

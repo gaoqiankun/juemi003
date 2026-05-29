@@ -12,7 +12,8 @@ from cubie.vram import CancelSignal, VRAMAllocator, WeightAllocation
 
 
 class _ModelStoreProtocol(Protocol):
-    async def get_model(self, model_id: str) -> dict[str, Any] | None: ...
+    async def get_model(self, model_id: str) -> dict[str, Any] | None:
+        ...
 
 
 class _ModelRuntimeProtocol(Protocol):
@@ -24,7 +25,9 @@ class _ModelRuntimeProtocol(Protocol):
     weight_vram_mb: int | None
 
 
-GPUWorkerFactory = Callable[..., _ModelRuntimeProtocol | Awaitable[_ModelRuntimeProtocol]]
+GPUWorkerFactory = Callable[
+    ..., _ModelRuntimeProtocol | Awaitable[_ModelRuntimeProtocol]
+]
 
 
 def normalize_model_name(model_id: str) -> str:
@@ -58,7 +61,11 @@ def resolve_total_vram_mb(model_definition: dict[str, Any]) -> int | None:
 
 def looks_like_worker_crash(error: BaseException) -> bool:
     message = str(error).lower()
-    return "exited unexpectedly" in message or "worker process" in message and "exit" in message
+    return (
+        "exited unexpectedly" in message
+        or "worker process" in message
+        and "exit" in message
+    )
 
 
 def maybe_empty_cuda_cache() -> None:
@@ -183,7 +190,9 @@ class _ModelWorkerSchedulerAdapter:
         progress_cb=None,
         cancel_signal: CancelSignal | None = None,
     ) -> list[GenerationResult]:
-        callback = cast(Callable[[StageProgress], Awaitable[None] | None] | None, progress_cb)
+        callback = cast(
+            Callable[[StageProgress], Awaitable[None] | None] | None, progress_cb
+        )
         log_cuda_memory_snapshot(
             self._owner._logger,
             "model_worker.adapter_run_batch.cuda_memory",
@@ -235,11 +244,14 @@ class ModelWorker(LifecycleMixin, InferenceMixin, VRAMEstimateMixin):
         allocator: VRAMAllocator,
         gpu_worker_factory: GPUWorkerFactory,
         db_store: _ModelStoreProtocol,
+        *,
+        mock_provider_mode: bool = False,
     ) -> None:
         self.model_id = normalize_model_name(model_id)
         self._allocator = allocator
         self._gpu_worker_factory = gpu_worker_factory
         self._db_store = db_store
+        self._mock_provider_mode = bool(mock_provider_mode)
         self._logger = structlog.get_logger(__name__)
         self._weight_allocated = False
         self._inference_busy_holds = 0

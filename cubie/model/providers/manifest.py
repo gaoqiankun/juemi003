@@ -23,6 +23,8 @@ _BUILTIN_MANIFEST_PATHS = {
 }
 _MOCK_MANIFEST_PATHS = {
     "trellis2": _PROVIDER_ROOT / "trellis2" / "mock_manifest.yaml",
+    "hunyuan3d": _PROVIDER_ROOT / "hunyuan3d" / "mock_manifest.yaml",
+    "step1x3d": _PROVIDER_ROOT / "step1x3d" / "mock_manifest.yaml",
 }
 
 

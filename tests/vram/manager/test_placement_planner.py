@@ -10,6 +10,12 @@ from cubie.vram.manager import (
     plan_placement,
 )
 
+from .constants import (
+    SCALED_TRELLIS2_INFERENCE_MB,
+    SCALED_TRELLIS2_TOTAL_MB,
+    SCALED_TRELLIS2_WEIGHT_MB,
+)
+
 
 def _two_empty_gpus(total_mb: int = 24_000) -> list[DeviceState]:
     return [
@@ -34,7 +40,11 @@ def _idle(
 
 
 def test_empty_two_gpu_places_large_model() -> None:
-    request = AllocationRequest(model_id="trellis2", weight_mb=16_000, inference_mb=4_000)
+    request = AllocationRequest(
+        model_id="trellis2",
+        weight_mb=SCALED_TRELLIS2_WEIGHT_MB,
+        inference_mb=SCALED_TRELLIS2_INFERENCE_MB,
+    )
     decision = plan_placement(
         devices=_two_empty_gpus(),
         residencies=[],
@@ -48,7 +58,9 @@ def test_empty_two_gpu_places_large_model() -> None:
 def test_new_model_picks_empty_gpu_without_unnecessary_eviction() -> None:
     devices = _two_empty_gpus()
     residencies = [_idle("hunyuan3d", "0", 8_000)]
-    request = AllocationRequest(model_id="trellis2", weight_mb=10_000, inference_mb=4_000)
+    request = AllocationRequest(
+        model_id="trellis2", weight_mb=10_000, inference_mb=SCALED_TRELLIS2_INFERENCE_MB
+    )
 
     decision = plan_placement(devices=devices, residencies=residencies, request=request)
 
@@ -60,11 +72,15 @@ def test_new_model_picks_empty_gpu_without_unnecessary_eviction() -> None:
 def test_evicts_idle_residency_when_only_option() -> None:
     # GPU1 too small to hold the request; GPU0 must evict its idle resident.
     devices = [
-        DeviceState(device_id="0", total_mb=24_000),
-        DeviceState(device_id="1", total_mb=8_000),
+        DeviceState(device_id="0", total_mb=SCALED_TRELLIS2_TOTAL_MB),
+        DeviceState(device_id="1", total_mb=SCALED_TRELLIS2_TOTAL_MB - 1_000),
     ]
-    residencies = [_idle("hunyuan3d", "0", 16_000)]
-    request = AllocationRequest(model_id="trellis2", weight_mb=16_000, inference_mb=4_000)
+    residencies = [_idle("hunyuan3d", "0", SCALED_TRELLIS2_WEIGHT_MB)]
+    request = AllocationRequest(
+        model_id="trellis2",
+        weight_mb=SCALED_TRELLIS2_WEIGHT_MB,
+        inference_mb=SCALED_TRELLIS2_INFERENCE_MB,
+    )
 
     decision = plan_placement(devices=devices, residencies=residencies, request=request)
 
@@ -75,18 +91,22 @@ def test_evicts_idle_residency_when_only_option() -> None:
 
 def test_busy_resident_is_never_evicted() -> None:
     devices = [
-        DeviceState(device_id="0", total_mb=24_000),
-        DeviceState(device_id="1", total_mb=8_000),
+        DeviceState(device_id="0", total_mb=SCALED_TRELLIS2_TOTAL_MB),
+        DeviceState(device_id="1", total_mb=SCALED_TRELLIS2_TOTAL_MB - 1_000),
     ]
     residencies = [
         ModelResidency(
             model_id="hunyuan3d",
             device_id="0",
-            weight_mb=16_000,
+            weight_mb=SCALED_TRELLIS2_WEIGHT_MB,
             state=ResidencyState.RESIDENT_BUSY,
         )
     ]
-    request = AllocationRequest(model_id="trellis2", weight_mb=16_000, inference_mb=4_000)
+    request = AllocationRequest(
+        model_id="trellis2",
+        weight_mb=SCALED_TRELLIS2_WEIGHT_MB,
+        inference_mb=SCALED_TRELLIS2_INFERENCE_MB,
+    )
 
     decision = plan_placement(devices=devices, residencies=residencies, request=request)
 
@@ -96,8 +116,12 @@ def test_busy_resident_is_never_evicted() -> None:
 
 def test_existing_resident_runs_in_place_when_inference_fits() -> None:
     devices = _two_empty_gpus()
-    residencies = [_idle("trellis2", "1", 16_000)]
-    request = AllocationRequest(model_id="trellis2", weight_mb=16_000, inference_mb=4_000)
+    residencies = [_idle("trellis2", "1", SCALED_TRELLIS2_WEIGHT_MB)]
+    request = AllocationRequest(
+        model_id="trellis2",
+        weight_mb=SCALED_TRELLIS2_WEIGHT_MB,
+        inference_mb=SCALED_TRELLIS2_INFERENCE_MB,
+    )
 
     decision = plan_placement(devices=devices, residencies=residencies, request=request)
 
@@ -110,11 +134,17 @@ def test_existing_resident_runs_in_place_when_inference_fits() -> None:
 def test_existing_resident_migrates_when_current_device_cannot_fit() -> None:
     # Current device (0) has external pressure leaving no room for inference.
     devices = [
-        DeviceState(device_id="0", total_mb=18_000, external_mb=2_000),
+        DeviceState(
+            device_id="0", total_mb=SCALED_TRELLIS2_TOTAL_MB, external_mb=1_000
+        ),
         DeviceState(device_id="1", total_mb=24_000),
     ]
-    residencies = [_idle("trellis2", "0", 16_000)]
-    request = AllocationRequest(model_id="trellis2", weight_mb=16_000, inference_mb=4_000)
+    residencies = [_idle("trellis2", "0", SCALED_TRELLIS2_WEIGHT_MB)]
+    request = AllocationRequest(
+        model_id="trellis2",
+        weight_mb=SCALED_TRELLIS2_WEIGHT_MB,
+        inference_mb=SCALED_TRELLIS2_INFERENCE_MB,
+    )
 
     decision = plan_placement(devices=devices, residencies=residencies, request=request)
 
@@ -128,19 +158,25 @@ def test_existing_resident_rejects_when_no_device_can_fit() -> None:
     # the current device has no inference room and the other is pinned by a busy
     # resident that cannot be evicted.
     devices = [
-        DeviceState(device_id="0", total_mb=18_000, external_mb=2_000),
-        DeviceState(device_id="1", total_mb=24_000),
+        DeviceState(
+            device_id="0", total_mb=SCALED_TRELLIS2_TOTAL_MB, external_mb=1_000
+        ),
+        DeviceState(device_id="1", total_mb=SCALED_TRELLIS2_TOTAL_MB),
     ]
     residencies = [
-        _idle("trellis2", "0", 16_000),
+        _idle("trellis2", "0", SCALED_TRELLIS2_WEIGHT_MB),
         ModelResidency(
             model_id="busy_peer",
             device_id="1",
-            weight_mb=22_000,
+            weight_mb=SCALED_TRELLIS2_TOTAL_MB - 1_000,
             state=ResidencyState.RESIDENT_BUSY,
         ),
     ]
-    request = AllocationRequest(model_id="trellis2", weight_mb=16_000, inference_mb=4_000)
+    request = AllocationRequest(
+        model_id="trellis2",
+        weight_mb=SCALED_TRELLIS2_WEIGHT_MB,
+        inference_mb=SCALED_TRELLIS2_INFERENCE_MB,
+    )
 
     decision = plan_placement(devices=devices, residencies=residencies, request=request)
 

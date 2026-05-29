@@ -13,7 +13,7 @@ components:
       path: /tmp/cubie/mock/trellis2
     target: weights/
 inference:
-  vram_mb: 24000
-  weight_vram_mb: 15000
-  inference_vram_mb: 9000
+  vram_mb: 8000
+  weight_vram_mb: 5000
+  inference_vram_mb: 3000
 dependencies: []

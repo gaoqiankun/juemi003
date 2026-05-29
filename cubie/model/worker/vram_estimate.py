@@ -3,7 +3,14 @@ from __future__ import annotations
 import time
 
 from cubie.core.observability.metrics import record_vram_observation
+from cubie.model.base import ModelProviderConfigurationError
 from cubie.model.manifest import resolve_manifest_inference
+from cubie.model.providers.manifest import load_builtin_provider_manifest
+from cubie.model.providers.mock_vram import (
+    mock_vram_env_overrides,
+    normalize_mock_provider_key,
+    resolve_mock_vram_mb,
+)
 from cubie.model.worker import (
     maybe_empty_cuda_cache,
     normalize_optional_vram_mb,
@@ -36,6 +43,42 @@ class VRAMEstimateMixin:
             else:
                 inference_mb = 1
         self.inference_vram_mb = max(inference_mb, 1)
+        if getattr(self, "_mock_provider_mode", False):
+            self.apply_mock_provider_vram_estimates(model_definition)
+
+    def apply_mock_provider_vram_estimates(
+        self,
+        model_definition: dict[str, object],
+    ) -> None:
+        provider_key = normalize_mock_provider_key(
+            model_definition.get("provider_type") or self.model_id
+        )
+        model_key = normalize_mock_provider_key(
+            model_definition.get("id") or self.model_id
+        )
+        env_weight_mb, env_inference_mb = mock_vram_env_overrides(provider_key)
+        inference_hints = resolve_manifest_inference(model_definition)
+
+        if model_key == provider_key:
+            try:
+                inference_hints = load_builtin_provider_manifest(
+                    provider_key,
+                    mock=True,
+                ).inference
+            except ModelProviderConfigurationError:
+                if env_weight_mb is None and env_inference_mb is None:
+                    return
+        elif env_weight_mb is None and env_inference_mb is None:
+            return
+
+        weight_mb, inference_mb = resolve_mock_vram_mb(
+            provider_key,
+            inference=inference_hints,
+            weight_mb=env_weight_mb,
+            inference_mb=env_inference_mb,
+        )
+        self.weight_vram_mb = weight_mb
+        self.inference_vram_mb = inference_mb
 
     def consume_latest_inference_peak_mb(self) -> int | None:
         gpu_worker = self._gpu_worker

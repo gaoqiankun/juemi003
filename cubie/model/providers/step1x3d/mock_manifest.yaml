@@ -1,0 +1,19 @@
+manifest_version: 1
+id: step1x3d-mock
+provider_type: step1x3d
+display_name: Step1X-3D Mock
+version: "1.0"
+description: Step1X-3D mock provider manifest with a local stub source
+default_enabled: false
+default_default: false
+components:
+  - id: main_weights
+    source:
+      kind: local
+      path: /tmp/cubie/mock/step1x3d
+    target: weights/
+inference:
+  vram_mb: 6500
+  weight_vram_mb: 4000
+  inference_vram_mb: 2500
+dependencies: []

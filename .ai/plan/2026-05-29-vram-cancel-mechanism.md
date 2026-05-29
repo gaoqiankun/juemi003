@@ -7,6 +7,7 @@ Branch: feat/vram-manager-redesign
 ## Progress
 
 - M1 ✓ done (2026-05-29):`cubie/vram/cancel.py` 落地 `CancelSignal`(asyncio.Event-backed,single-shot)+ `OperationCancelled`;签名贯通 base → stage → worker adapter → AsyncGPUWorker → provider 全链路;4 个新 unit test;pytest no-CUDA 362 passed(baseline 163 远超),ruff 0 new。**Cross-module surprise**:`ProcessGPUWorker` 接受 `cancel_signal` 但因 asyncio.Event 不可跨 IPC 队列在子进程内忽略(`worker_main.py:96` 显式传 `None`)。M2/M5 子进程 cancel 需 IPC-兼容设计(multiprocessing.Event / 控制消息),将在 M2 提交时补 `.ai/decisions.md` 条目。
+- **M0 ✓ done (2026-05-29,REVISE 后)**:Production mock provider parametric。新文件 `cubie/model/providers/mock_vram.py` 提供 `MOCK_VRAM_DEFAULTS_MB`(trellis2 5000/3000、step1x3d 4000/2500、hunyuan3d 3500/2000)+ `mock_vram_env_overrides`(读 `CUBIE_MOCK_<UPPER>_{WEIGHT,INFERENCE}_MB`)+ `resolve_mock_vram_mb`(kwarg > manifest hint > default 解析链)。3 个 Mock provider 加 `_PROVIDER_TYPE` 常量 + `__init__`/`from_manifest` `weight_mb`/`inference_mb` kwargs,`estimate_*` 改读 `self._weight_mb/self._inference_mb`。新增 2 个 `mock_manifest.yaml`(hunyuan3d / step1x3d)+ trellis2 校准到 5000/3000,`manifest.py:_MOCK_MANIFEST_PATHS` 注册。`factory._build_mock_provider` 走 env + manifest fallback。**Cross-module fix**(见 `.ai/decisions.md` D-VRAM-4):`ModelWorker` 加 `mock_provider_mode` 标志 + `apply_mock_provider_vram_estimates` 在 `load_estimates_from_db` 末尾按 provider_type 二次覆盖 weight/inference,解决 DB `weight_vram_mb=16000` 早于 provider 实例化导致 A4000 上 5 个 API test 永久 fail 的根因。`tests/vram/manager/constants.py` 抽 SCALED_TRELLIS2 常量、`tests/api/test_api.py` 加 `test_mock_vram_env_override_can_force_task_load_oom`(env 30000 触 OOM,plan 原写 20000 但 no-CUDA fallback 24 GiB 下不触,改 30000 保留语义)。pytest 369 passed(CUDA A4000)/ 78 passed(no-CUDA spot-check),ruff 0 new。**REVISE 历史**:首轮 Worker 顺手 format-on-save 在 4 个文件加 ~660 行 cosmetic line-wrap diff,Orchestrator 拒收并发 REVISE prompt,Worker 用 `git checkout 945b71e -- <file>` 回退后只重应用 M0 实质 delta,4 文件总 diff 从 660 → 198 行。
 - M2 — pending
 - M3 — pending
 - M4 — pending
@@ -42,7 +43,32 @@ Branch: feat/vram-manager-redesign
 
 ## Milestones
 
-### M1 — CancelSignal 接口 + 签名贯通
+### M0 — Production mock provider parametric(必做,先于 M2)
+
+**Why**:用户 2026-05-27 反馈明确「scaled provider 必须在 A4000 上跑通真实 nvml 路径」,且「需要 OOM 时调大、正常时调小」。Live harness `GenericModel` 路径做对了,production mock 路径(`cubie/model/providers/*/{provider.py, mock_manifest.yaml}`)从未继承此设计,硬编 15000/16000 校准在 A6000 deploy 机,造成 lab A4000 上 5 个 `tests/api/test_api.py::test_*` 永久 fail,M2-M7 真实 nvml 路径无法验证。
+
+**Scope**:
+- `MockTrellis2Provider` / `MockStep1X3DProvider` / `MockHunyuan3DProvider`(3 类):构造时接受 `weight_mb: int | None = None` / `inference_mb: int | None = None` / `inference_mb_per_unit: int | None = None`(覆盖 `batch_size * 20_000 - weight` 公式),默认从 manifest 的 `inference.weight_vram_mb` / `inference_vram_mb` 读;若 manifest 也没给 → 安全默认值(weight ~5000、inference ~3000,A4000-fit)
+- `from_manifest(manifest, *, stage_delay_ms=60, weight_mb=None, inference_mb=None)`:新增 kwargs,透传到构造器
+- `estimate_weight_vram_mb` / `estimate_inference_vram_mb`:不再硬编,读 self._weight_mb / self._inference_mb;`options` 仍可影响(保留现有 batch_size 公式语义,但参数化基线)
+- `factory._build_mock_provider`:`from_manifest(manifest, stage_delay_ms=mock_delay_ms)` 不变(默认 None → manifest 值);新增可选 env 覆盖 `CUBIE_MOCK_<UPPER>_WEIGHT_MB` / `CUBIE_MOCK_<UPPER>_INFERENCE_MB`(供运行时 OOM 场景调大,无需改 fixture)
+- 3 个 `mock_manifest.yaml`:`weight_vram_mb` / `inference_vram_mb` 校准到 A4000-fit baseline(trellis2:weight 5000 / inf 3000;step1x3d:weight 4000 / inf 2500;hunyuan3d:weight 3500 / inf 2000 — 这组数字需 Worker 在 plan 报告中验证 placement_planner / OOM 场景仍有意义,可微调)
+- API/integration test fixtures(`tests/api/test_api.py` 及其 fixtures):需 OOM 的 test 显式注入大 weight(>14950),需正常的 test 用默认小 weight。Worker 调研 fixture 位置后定具体注入点(env var / monkeypatch / fixture param)
+- `tests/vram/manager/test_placement_planner.py` 等 14+ 处 `16_000` 硬编:抽到模块级常量(`SCALED_TRELLIS2_WEIGHT_MB = 5_000` 等),所有 placement test 引用常量;OOM-trigger 类 test 用「常量 + N」表达「故意大」的语义
+- `cubie/model/store/migrations.py:64` 中的 `SET weight_vram_mb = 16000` 是 DB 修复 migration,**不动**(历史数据修复,语义不变)
+
+**AC**:
+- AC0.1:`MockTrellis2Provider(weight_mb=N).estimate_weight_vram_mb({}) == N`;`from_manifest(manifest_with_5000).estimate_weight_vram_mb({}) == 5000`;构造时 kwarg 优先于 manifest
+- AC0.2:`tests/api/test_api.py` 5 个之前 fail 的 test,在 A4000(CUDA 可见,真实 nvml)下 PASS;且在 `CUDA_VISIBLE_DEVICES=` 下仍 PASS
+- AC0.3:新加 OOM 场景 test:显式注入 `weight_mb=20000` → API test 期望 `task.status=failed, reason="insufficient VRAM ..."`(验证「调大触发 OOM」语义在 production mock 路径成立)
+- AC0.4:全量 `uv run python -m pytest tests -q` 在 A4000 CUDA 可见下 ≥ 162 baseline 不退化(此处 baseline 应以 A4000 真实 nvml 跑出的数字为准,而非 no-CUDA 数字);`ruff` 0 new
+- AC0.5:`vram-live` harness 不受影响(独立路径,不应改)
+
+**Out of Scope**(留后续):
+- 真实 provider (Trellis2Provider 等非 Mock)的 estimate 不动
+- migrations.py:64 的历史 DB 修复值
+- 双卡 mock(deploy 阶段)
+- mock_manifest.yaml 默认值的微调若 placement_planner 测试语义破坏,Worker 可调整数字,但需 plan 报告说明
 
 新增 `cubie/vram/cancel.py`(或 `cubie/task/cancel.py`,具体路径由 Worker 调研后决定,优先级:`vram/` 若 allocator 也用,否则 `task/`):
 

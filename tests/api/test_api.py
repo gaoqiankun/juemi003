@@ -6186,3 +6186,31 @@ def test_minio_artifact_store_requires_complete_config(tmp_path: Path) -> None:
         match="OBJECT_STORE_ENDPOINT, OBJECT_STORE_BUCKET, OBJECT_STORE_ACCESS_KEY, OBJECT_STORE_SECRET_KEY",
     ):
         create_test_app(config)
+
+
+def test_mock_vram_env_override_can_force_task_load_oom(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CUBIE_MOCK_TRELLIS2_WEIGHT_MB", "30000")
+    with make_client(tmp_path, queue_delay_ms=0) as client:
+        create_response = client.post(
+            "/v1/tasks",
+            headers=task_auth_headers(client),
+            json={
+                "type": "image_to_3d",
+                "model": "trellis2",
+                "input_url": upload_input_url(client),
+                "options": {"resolution": 1024},
+            },
+        )
+        assert create_response.status_code == 201
+        failed_payload = wait_for_status(
+            client,
+            create_response.json()["taskId"],
+            "failed",
+        )
+
+    assert failed_payload["currentStage"] == "queued"
+    assert "insufficient VRAM" in failed_payload["error"]["message"]
+
