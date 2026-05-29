@@ -119,9 +119,11 @@ class ScaledProviderBase(GenericModel):
         images: Sequence[object],
         options: Mapping[str, object],
         progress_cb: object | None = None,
+        cancel_signal: object | None = None,
         cancel_flags: object | None = None,
     ) -> list[ScaledGenerationResult]:
         _ = progress_cb
+        _ = cancel_signal
         _ = cancel_flags
         results = []
         for _image in images:

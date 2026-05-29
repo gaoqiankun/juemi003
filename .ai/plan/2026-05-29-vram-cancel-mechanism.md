@@ -1,0 +1,154 @@
+# VRAM Cancel Mechanism — End-to-End Signal Threading
+
+Date: 2026-05-29
+Status: in-progress
+Branch: feat/vram-manager-redesign
+
+## Progress
+
+- M1 ✓ done (2026-05-29):`cubie/vram/cancel.py` 落地 `CancelSignal`(asyncio.Event-backed,single-shot)+ `OperationCancelled`;签名贯通 base → stage → worker adapter → AsyncGPUWorker → provider 全链路;4 个新 unit test;pytest no-CUDA 362 passed(baseline 163 远超),ruff 0 new。**Cross-module surprise**:`ProcessGPUWorker` 接受 `cancel_signal` 但因 asyncio.Event 不可跨 IPC 队列在子进程内忽略(`worker_main.py:96` 显式传 `None`)。M2/M5 子进程 cancel 需 IPC-兼容设计(multiprocessing.Event / 控制消息),将在 M2 提交时补 `.ai/decisions.md` 条目。
+- M2 — pending
+- M3 — pending
+- M4 — pending
+- M5 — pending
+- M6 — pending
+- M7 — pending
+
+## Goal
+
+把 cancel 信号从 `cancel_task` API 一路打通到 **stage / allocator wait loops / mock provider 内部**,任何 GPU 阶段(GPU_LOADING / GPU_RUNNING)以及 allocator inference acquire 的等待中收到 cancel 都能干净中断:不泄漏 ledger、释放 inference lease、状态机收尾为 CANCELLED、不出 invalid transition。本地用 scaled mock provider 跑出与真实 provider 流程等价的 cancel 行为,**真实 provider 内部 cancel_signal 落地不在本 plan 范围**(deploy 阶段再做)。
+
+## 设计原则
+
+1. **协作式 cancel**:cancel 不是强制 task.cancel(),而是设置 `CancelSignal` + 各等待点协作检查 → 抛 `OperationCancelled` → caller catch + 清理。原因:VRAM ledger 是显式状态,强制中断会留 dangling allocation。
+2. **统一 signal 接口**:不引入两种 cancel 语义(asyncio.CancelledError vs flag),用单一 `CancelSignal` 类,内部可由 asyncio.Event 实现。
+3. **单次 cancel 不可撤销**:`CancelSignal.cancel()` 是单向操作,一旦设置不能 reset(避免竞态)。
+4. **签名贯通,不留隐式 None**:`cancel_signal: CancelSignal | None` 显式传参;现有 `cancel_flags=None` 暂留(deprecation tag),deploy 阶段 provider 落地时再清理。
+5. **stage 收尾责任在 stage**:provider 抛 `OperationCancelled`,stage 负责释放 inference lease + 转 `StageCancelled` + 不重试(retry handler 只处理 OOM)。
+6. **allocator 等待点协作**:`_attempt_local_book_with_eviction` 的 `await asyncio.sleep(...)` 前后检查 signal;持锁期间不阻塞 cancel(cancel 不需要拿 allocator lock)。
+
+## 当前现实基线
+
+(为 milestone 提供 grounding,执行时对照)
+
+- API `cancel_task` 仅 GPU_QUEUED 可 cancel,其他状态返回 `not_cancellable`(`cubie/task/pipeline/lifecycle.py:55`)
+- 4 个 provider `run_batch(cancel_flags=None)` 全部 `_ = cancel_flags` 忽略:step1x3d / hunyuan3d / trellis2 / `vram/manager/live/providers.py`
+- `BaseModelProvider.run_batch` 协议带 `cancel_flags=None` 字段(`cubie/model/base.py:76`)— 字段已存在,信号未通
+- Stage `gpu_stage._run_batch_with_progress` 调 `worker.run_batch(prepared_inputs=, options=, progress_cb=)` 不传 cancel_flags(`cubie/stage/gpu_stage.py:216`)
+- Allocator 主等待点:`cubie/vram/allocator/inference.py:137` `while True:` 配 `await asyncio.sleep(_INFERENCE_WAIT_SECONDS)`(line 179),`_INFERENCE_WAIT_SECONDS` / `_MIGRATION_WAIT_SECONDS` 在 `__init__.py:226`
+- Weight allocator 无 wait loop,但 `evict_worker` await;`_attempt_cross_device_migration` 单次扫描无等待
+- 16 个 live scenarios 无 cancel 相关
+- 状态机:GPU_LOADING / GPU_RUNNING → CANCELLED transition 合法性 **执行时确认**(`cubie/task/sequence.py`)
+
+## Milestones
+
+### M1 — CancelSignal 接口 + 签名贯通
+
+新增 `cubie/vram/cancel.py`(或 `cubie/task/cancel.py`,具体路径由 Worker 调研后决定,优先级:`vram/` 若 allocator 也用,否则 `task/`):
+
+- `class OperationCancelled(Exception)` — cancel 中断异常
+- `class CancelSignal` — 简单接口:`cancel() / is_cancelled() / raise_if_cancelled()`,内部 asyncio.Event 或 threading.Event(根据 allocator/provider 是否跨线程决定 — Worker 调研)
+- 不引入 cancel reason / who-cancelled metadata,留到 deploy 阶段(YAGNI)
+
+签名贯通:
+- `cubie/model/base.py:BaseModelProvider.run_batch`:新增 `cancel_signal: CancelSignal | None = None` 形参,保留 `cancel_flags=None`(暂兼容标记 `# deprecated, see plan 2026-05-29`)
+- `cubie/stage/gpu_stage.py:_run_batch_with_progress`:接受 `cancel_signal` 并转发给 `worker.run_batch(..., cancel_signal=...)`
+- `worker.run_batch` 转发给 `provider.run_batch(..., cancel_signal=...)`(若 worker 是 `cubie/model/runtime/...` 或类似的代理层,Worker 调研后定位)
+- 真实 provider(step1x3d / hunyuan3d / trellis2)签名加 `cancel_signal=None` 形参但仍 `_ = cancel_signal`(deploy 阶段落地,本 plan **不动 provider 内部逻辑**)
+
+**AC1**:`cubie/vram/cancel.py` 或 `cubie/task/cancel.py` 存在,`CancelSignal` + `OperationCancelled` 可被 import;pytest 单元测试覆盖 `cancel()` / `is_cancelled()` / `raise_if_cancelled()` 三方法;签名贯通无 type error。
+
+### M2 — Engine signal map + cancel_task pipeline 改造
+
+- `cubie/task/engine/tasks.py` 或 `pipeline/lifecycle.py`:维护 `_cancel_signals: dict[task_id, CancelSignal]`(line 159 附近)
+- 任务进入 GPU stage 时(stage 入口)注册 signal,任务终态(SUCCEEDED / FAILED / CANCELLED)时移除
+- `pipeline/lifecycle.py:cancel_task`(line 45)改造:
+  - GPU_QUEUED:保持现行 → CANCELLED 终态(`cancelled` outcome)
+  - GPU_LOADING / GPU_RUNNING:调用 `_cancel_signals[task_id].cancel()` → 返回新 outcome `cancelling`(区别于 `cancelled`);终态由 stage 收尾时写入
+  - GPU_EXPORTING:保持 `not_cancellable`(**OOS**)
+  - terminal status:保持 `already_terminal`
+- 新 `CancelRequestResult` outcome `cancelling`(若 enum 严格,加值)
+
+**AC2**:cancel_task 在 GPU_LOADING / GPU_RUNNING 下返回 `cancelling`;signal map 准确(注册/移除时机);pytest 集成测试:cancel_task → signal.is_cancelled() == True。
+
+### M3 — Live mock provider 协作响应
+
+- `cubie/vram/manager/live/providers.py:run_batch`(line 88-106):每个 `await asyncio.sleep(0)` 之前调 `cancel_signal.raise_if_cancelled()`(若 cancel_signal 非 None)
+- `run_single` 内若有迭代点,在 progress_cb 调用前后插入检查(若无迭代,只在 run_batch 顶层检查即可)
+- 真实 provider **不动**(OOS)
+
+**AC3**:scaled mock provider 在 cancel 后下一个 `await asyncio.sleep(0)` 处抛 `OperationCancelled`(< 100ms 响应),不影响未 cancel 的正常 run_batch;新 unit test 覆盖。
+
+### M4 — Allocator 等待点协作
+
+- `cubie/vram/allocator/inference.py:_attempt_local_book_with_eviction`(line 137 `while True:`):在 `await asyncio.sleep(self._INFERENCE_WAIT_SECONDS)` 前后检查 `cancel_signal.raise_if_cancelled()`
+- Allocator API `acquire_inference` / `request_weight` 等接受 `cancel_signal: CancelSignal | None = None` 形参,默认 None 保持当前行为
+- `evict_worker` await 路径:若 evict 期间 cancel,允许 evict 完成(evict 是清理动作,不应被 cancel 打断,否则留 dangling 状态);cancel 在 evict 返回后下一次 wait 检查时生效
+- Stage 调用 allocator 时传 cancel_signal
+- 状态机协作:allocator 抛 `OperationCancelled` 时,caller(stage)负责清理 in-flight booking(若 try_book_inference 已成功但抛出,需 release;若未成功,无需清理)
+
+**AC4**:allocator 在 inference wait loop 中 cancel 后 ≤ `_INFERENCE_WAIT_SECONDS + ε` 抛 `OperationCancelled`;无 ledger 残留(`vram_state()` 显示 booked == 0);新单元测试。
+
+### M5 — Stage 收尾路径 + 状态机
+
+- `cubie/stage/gpu_stage.py:_run_batch_with_progress`(line 208):try / except `OperationCancelled`:
+  - 释放 inference lease(scheduler.release / allocator.release_inference)
+  - 抛新异常 `StageCancelled`(或复用现有,Worker 调研:`cubie/stage/__init__.py` 是否有合适异常)
+- `cubie/task/pipeline/gpu_stage.py:retry_handler`(line 78):catch `StageCancelled` 不重试,直接 re-raise
+- 顶层 pipeline:catch `StageCancelled` → `transition_to(CANCELLED)` + `publish_update`
+- 验证状态机:GPU_LOADING → CANCELLED、GPU_RUNNING → CANCELLED 是否合法(`cubie/task/sequence.py`);若非法,加入合法 transitions(并在 plan 报告中标注 cross-module 行为变化,记入 `.ai/decisions.md`)
+
+**AC5**:GPU_LOADING/RUNNING 中 cancel → 最终状态 CANCELLED,无 invalid transition log;inference/weight ledger 在 cancel 后回到无该 task 的状态;不触发 OOM retry。
+
+### M6 — Live scenarios
+
+`cubie/vram/manager/live/runner.py` 新增三个 scenario:
+
+- `scenario_cancel_during_inference`:模型已 RESIDENT_BUSY,run_batch 进行中触发 cancel → 验证:provider 抛 `OperationCancelled` → stage 释放 inference lease → 模型回 RESIDENT_IDLE → 状态机 CANCELLED → 同卡 peer 模型未被驱逐(cancel ≠ OOM)→ 无 ledger drift
+- `scenario_cancel_during_allocator_wait`:占满 inference budget → 第二个 task 进入 `_attempt_local_book_with_eviction` wait loop → 触发 cancel → 验证 cancel 在 ≤ `_INFERENCE_WAIT_SECONDS` 内生效 → 抛 `OperationCancelled` → 状态机 CANCELLED → 无残留 booking
+- `scenario_cancel_during_load`:模型未 resident,acquire_weight 期间触发 cancel(M4 weight allocator 不带 wait,主要测 cancel 在 evict await 后下一个 check 点生效)→ 若 evict 完成则 cancel 在 evict 后生效;若 evict 失败则 cancel 在 raise VRAMInsufficient 之前/之后(行为定义见执行)→ 状态机 CANCELLED 或 FAILED(由 try/except 顺序决定,Worker 在报告中明确)
+
+scenario 注册:更新 `runner.run(scenarios)` 调度;遵守 AGENTS.md "harness 文件粒度问题留待功能完善后再整理"(MEMORY.md Pending Decisions),本 plan 不拆 runner.py。
+
+**AC6**:三个 scenario 在 live runner 中 PASS(Docker-isolated `.venv-gpu`);三个 scenario 的事件流(allocator events + state machine transitions + ledger snapshots)在 plan 报告中记录;无 host-global OOM 风险(继承现有 Docker 隔离)。
+
+### M7 — pytest 集成测试
+
+- `tests/vram/test_cancel_signal.py`:CancelSignal 单元测试(M1)
+- `tests/vram/test_cancel_allocator.py`:allocator wait + evict 中 cancel(M4)
+- `tests/integration/test_cancel_during_inference.py`:API cancel_task → pipeline → stage → mock provider 全链路(M5);用 mock provider(不依赖 live CUDA),覆盖三类 cancel 时机(queued / loading / running)
+- 现有测试 baseline ≥ 163 pass 保持;新增至少 8 个 cancel test cases
+
+**AC7**:`uv run python -m pytest tests -q` 全绿 ≥ 171 pass(163 baseline + ≥ 8 new);`uv run ruff check .` 0 new issues。
+
+## Out of Scope
+
+- 真实 provider(step1x3d / hunyuan3d / trellis2)`cancel_signal` **内部实现**:provider 各自内部 pipeline 复杂(多步推理 / 子模型链),deploy 阶段单开 plan;本 plan 只让真实 provider 签名带 `cancel_signal` 但仍 `_ = cancel_signal` 忽略(行为不变)
+- GPU_EXPORTING 阶段 cancel:导出已基本无 VRAM 持有,价值低,单独 plan
+- SSE 连接断开自动 cancel:这是 API 层语义,与 VRAM 机制正交
+- 已 SUCCEEDED / FAILED 任务的撤销:不在 cancel 语义内
+- cancel reason / who-cancelled metadata:YAGNI,deploy 阶段视需要再加
+- `runner.py` 1092 行拆分:遵守 MEMORY.md Pending Decisions(留待功能完善后)
+- Allocator `_attempt_cross_device_migration`(单次扫描无 wait loop)的 cancel 支持:无 wait 即无 cancel 价值,不动
+- probe 失败降级 / 双卡 MIGRATE / 真实 provider 接入:独立 plan(MEMORY.md Pending Decisions 中其他三项)
+
+## Acceptance Criteria
+
+- AC1: CancelSignal 接口 + OperationCancelled 异常存在,签名贯通(M1)
+- AC2: cancel_task 在 GPU_LOADING/RUNNING 下设置 signal 并返回 `cancelling`(M2)
+- AC3: mock provider 在 cancel 后 ≤ 100ms 抛 OperationCancelled(M3)
+- AC4: allocator inference wait loop 在 cancel 后 ≤ `_INFERENCE_WAIT_SECONDS + ε` 抛 OperationCancelled,无 ledger 残留(M4)
+- AC5: GPU_LOADING/RUNNING 中 cancel → CANCELLED 终态,无 invalid transition,lease 释放(M5)
+- AC6: 三个 live scenario PASS,Docker-isolated,无 ledger drift,同卡 peer 不被错误驱逐(M6)
+- AC7: pytest ≥ 171 pass,ruff 0 new issues,baseline 不退化(M7)
+
+## Dispatch Order
+
+M1 → M2(可并行 M3、M4 等 M1 完成)→ M5(等 M2/M3/M4)→ M6 → M7(贯穿,各 M 完成后增量补)。每个 M 单独 Worker dispatch,完成一个 commit 一个(AGENTS.md "每个任务的 plan 文件 status: done 必须和代码在同一个 commit"——本 plan 整体 done 在 M7 完成后)。
+
+## Risks
+
+- **R1**:状态机可能不允许 GPU_LOADING → CANCELLED / GPU_RUNNING → CANCELLED transition(`cubie/task/sequence.py`)。M5 执行时若发现需新增合法 transition,作为 cross-module 行为变化记入 `.ai/decisions.md`(Worker 报告必须 surface)。
+- **R2**:Allocator 的 `_lock` 持锁期间 await asyncio.sleep 是否会阻塞 cancel? sleep 本身可被 cancel,但需确认 sleep 抛 `OperationCancelled` 后 lock 正确释放(`async with` 保证)。M4 测试需覆盖锁释放路径。
+- **R3**:scaled mock provider 当前 `run_batch` 只有 `await asyncio.sleep(0)`(一次,line 98),cancel 响应粒度受限于 batch 内迭代次数。若实际 batch 大小为 1,cancel 几乎只能在进入 run_batch 之前生效。M3 执行时需在 `run_single` 内的合适时机也插入 cancel check(对照真实 provider 的迭代点设计)。
+- **R4**:engine signal map 注册/移除时机错位会留 stale signal(进而被下一个同 task_id 重用)。M2 设计需明确:注册时机 = stage 入口;移除时机 = stage 终态(包括 cancel 终态);终态后再 cancel_task → `already_terminal`。

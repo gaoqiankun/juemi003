@@ -93,6 +93,7 @@ def process_run_message(
                 images=prepared_inputs,
                 options=options,
                 progress_cb=progress_cb,
+                cancel_signal=None,
             )
         )
     except ModelProviderExecutionError as exc:  # pragma: no cover - real runtime only

@@ -19,7 +19,7 @@ from cubie.model import (
 from cubie.model.gpu import GPUSlot
 from cubie.stage import BaseStage, StageExecutionError, StageUpdateHandler
 from cubie.task import RequestSequence, TaskStatus
-from cubie.vram import InternalVRAMContentionTimeoutError
+from cubie.vram import CancelSignal, InternalVRAMContentionTimeoutError
 
 _GPU_STATUS_ORDER: dict[TaskStatus, int] = {
     TaskStatus.GPU_SS: 1,
@@ -198,11 +198,13 @@ class GPUStage(BaseStage):
         *,
         on_update: StageUpdateHandler | None = None,
         run_context: _GPUStageRunContext,
+        cancel_signal: CancelSignal | None = None,
     ) -> RequestSequence:
         return await self._run_batch_with_progress(
             sequence,
             on_update=on_update,
             run_context=run_context,
+            cancel_signal=cancel_signal,
         )
 
     async def _run_batch_with_progress(
@@ -211,6 +213,7 @@ class GPUStage(BaseStage):
         *,
         on_update: StageUpdateHandler | None,
         run_context: _GPUStageRunContext,
+        cancel_signal: CancelSignal | None = None,
     ) -> RequestSequence:
         try:
             results = await run_context.slot.worker.run_batch(
@@ -222,6 +225,7 @@ class GPUStage(BaseStage):
                     on_update,
                     run_context.timings,
                 ),
+                cancel_signal=cancel_signal,
             )
         except ModelProviderExecutionError as exc:
             raise StageExecutionError(exc.stage_name, str(exc)) from exc

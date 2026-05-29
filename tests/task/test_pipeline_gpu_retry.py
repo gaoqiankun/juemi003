@@ -79,9 +79,11 @@ class _RetryingWorker:
         prepared_inputs: list[object],
         options: dict[str, Any],
         progress_cb=None,
+        cancel_signal=None,
     ) -> list[GenerationResult]:
         _ = prepared_inputs
         _ = options
+        _ = cancel_signal
         self.run_calls += 1
         if self.run_calls == 1 or self._always_oom:
             await self._emit(progress_cb, "ss")

@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from cubie.vram.cancel import CancelSignal
 from cubie.vram.manager.model import GenericModel
 from cubie.vram.manager.types import ProviderDemand
 
@@ -90,8 +91,10 @@ class LiveScaledProviderBase(GenericModel):
         images: list[object],
         options: dict[str, Any],
         progress_cb=None,
+        cancel_signal: CancelSignal | None = None,
         cancel_flags=None,
     ) -> list[GenerationResult]:
+        _ = cancel_signal
         _ = cancel_flags
         results: list[GenerationResult] = []
         for image_index, _image in enumerate(images):

@@ -153,10 +153,13 @@ def test_process_gpu_worker_stop_waits_for_clean_shutdown() -> None:
 
 def test_async_gpu_worker_startup_weight_mb_is_none() -> None:
     class FakeProvider:
-        async def run_batch(self, images, options, progress_cb):  # noqa: ANN001
+        async def run_batch(  # noqa: ANN001
+            self, images, options, progress_cb, cancel_signal=None
+        ):
             _ = images
             _ = options
             _ = progress_cb
+            _ = cancel_signal
             return []
 
     worker = AsyncGPUWorker(

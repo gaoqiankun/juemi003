@@ -42,10 +42,13 @@ def test_worker_process_main_reports_inference_peak_mb(
     monkeypatch,
 ) -> None:
     class FakeProvider:
-        async def run_batch(self, images, options, progress_cb):  # noqa: ANN001
+        async def run_batch(  # noqa: ANN001
+            self, images, options, progress_cb, cancel_signal=None
+        ):
             _ = images
             _ = options
             _ = progress_cb
+            _ = cancel_signal
             return ["ok"]
 
     class FakeCuda:

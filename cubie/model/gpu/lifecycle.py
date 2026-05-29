@@ -16,6 +16,7 @@ from cubie.model import (
 )
 from cubie.model.gpu.messaging import serialize_prepared_inputs
 from cubie.model.gpu.worker_main import worker_process_main
+from cubie.vram.cancel import CancelSignal
 
 ProgressCallback = Callable[[StageProgress], Awaitable[None] | None]
 _RESPONSE_QUEUE_POLL_TIMEOUT_SECONDS = 1.0
@@ -79,9 +80,11 @@ class ProcessGPUWorkerLifecycleMixin:
         prepared_inputs: list[object],
         options: dict,
         progress_cb: ProgressCallback | None = None,
+        cancel_signal: CancelSignal | None = None,
     ) -> list[GenerationResult]:
         if self._process is None:
             raise RuntimeError("GPU worker process is not running")
+        _ = cancel_signal
         request_id = uuid.uuid4().hex
         future: asyncio.Future[list[GenerationResult]] = (
             asyncio.get_running_loop().create_future()

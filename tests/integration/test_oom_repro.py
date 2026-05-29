@@ -125,6 +125,7 @@ class _Step1ProviderGPUWorker:
         prepared_inputs: list[object],
         options: dict[str, Any],
         progress_cb=None,
+        cancel_signal=None,
     ) -> list[GenerationResult]:
         self.run_calls += 1
         try:
@@ -132,6 +133,7 @@ class _Step1ProviderGPUWorker:
                 prepared_inputs,
                 options,
                 progress_cb,
+                cancel_signal=cancel_signal,
             )
         except Exception:
             os.environ.pop("CUBIE_FAKE_OOM", None)

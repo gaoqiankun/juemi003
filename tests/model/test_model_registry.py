@@ -42,10 +42,12 @@ class FakeGPUWorker:
         prepared_inputs: list[object],
         options: dict,
         progress_cb=None,
+        cancel_signal=None,
     ) -> list[GenerationResult]:
         _ = prepared_inputs
         _ = options
         _ = progress_cb
+        _ = cancel_signal
         return []
 
 

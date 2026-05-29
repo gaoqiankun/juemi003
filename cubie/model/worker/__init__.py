@@ -8,7 +8,7 @@ import structlog
 
 from cubie.model import GenerationResult, StageProgress
 from cubie.model.gpu import GPUSlotScheduler, GPUWorkerHandle
-from cubie.vram import VRAMAllocator, WeightAllocation
+from cubie.vram import CancelSignal, VRAMAllocator, WeightAllocation
 
 
 class _ModelStoreProtocol(Protocol):
@@ -181,6 +181,7 @@ class _ModelWorkerSchedulerAdapter:
         prepared_inputs: list[object],
         options: dict,
         progress_cb=None,
+        cancel_signal: CancelSignal | None = None,
     ) -> list[GenerationResult]:
         callback = cast(Callable[[StageProgress], Awaitable[None] | None] | None, progress_cb)
         log_cuda_memory_snapshot(
@@ -195,6 +196,7 @@ class _ModelWorkerSchedulerAdapter:
                 batch=prepared_inputs,
                 options=options,
                 progress_cb=callback,
+                cancel_signal=cancel_signal,
             )
         finally:
             log_cuda_memory_snapshot(

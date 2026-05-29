@@ -7,6 +7,7 @@ from typing import Any, Protocol
 from cubie.model import BaseModelProvider, GenerationResult
 from cubie.model.manifest import ResolvedManifest
 from cubie.model.providers.trellis2.provider import MockTrellis2Provider
+from cubie.vram.cancel import CancelSignal
 
 from .lifecycle import (
     PendingRequest,
@@ -78,6 +79,7 @@ class GPUWorkerHandle(Protocol):
         prepared_inputs: list[object],
         options: dict,
         progress_cb: ProgressCallback | None = None,
+        cancel_signal: CancelSignal | None = None,
     ) -> list[GenerationResult]: ...
 
     def consume_latest_inference_peak_mb(self) -> int | None: ...
@@ -110,11 +112,13 @@ class AsyncGPUWorker:
         prepared_inputs: list[object],
         options: dict,
         progress_cb: ProgressCallback | None = None,
+        cancel_signal: CancelSignal | None = None,
     ) -> list[GenerationResult]:
         return await self._provider.run_batch(
             images=prepared_inputs,
             options=options,
             progress_cb=progress_cb,
+            cancel_signal=cancel_signal,
         )
 
     def consume_latest_inference_peak_mb(self) -> int | None:

@@ -10,6 +10,7 @@ from cubie.model.errors import (
     ModelProviderExecutionError,
 )
 from cubie.model.manifest.types import ResolvedManifest
+from cubie.vram.cancel import CancelSignal
 
 
 @dataclass(slots=True)
@@ -73,7 +74,8 @@ class BaseModelProvider(ABC):
         images: list[object],
         options: dict[str, Any],
         progress_cb=None,
-        cancel_flags=None,
+        cancel_signal: CancelSignal | None = None,
+        cancel_flags=None,  # deprecated, replaced by cancel_signal — see .ai/plan/2026-05-29-vram-cancel-mechanism.md
     ) -> list[GenerationResult]:
         raise NotImplementedError
 

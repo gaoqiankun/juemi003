@@ -24,6 +24,7 @@ from cubie.model.providers.manifest import (
     assert_declared_components_available,
     require_component_local_path,
 )
+from cubie.vram.cancel import CancelSignal
 
 # ---------------------------------------------------------------------------
 # Mock provider
@@ -79,7 +80,15 @@ class MockHunyuan3DProvider:
             {"name": "material", "weight": 0.35},
         ]
 
-    async def run_batch(self, images, options, progress_cb=None, cancel_flags=None):
+    async def run_batch(
+        self,
+        images,
+        options,
+        progress_cb=None,
+        cancel_signal: CancelSignal | None = None,
+        cancel_flags=None,
+    ):
+        _ = cancel_signal
         _ = cancel_flags
         failure_stage = self.normalize_failure_stage(options.get("mock_failure_stage"))
         for stage_name in ("ss", "shape", "material"):
@@ -222,7 +231,15 @@ class Hunyuan3DProvider:
             {"name": "material", "weight": 0.35},
         ]
 
-    async def run_batch(self, images, options, progress_cb=None, cancel_flags=None):
+    async def run_batch(
+        self,
+        images,
+        options,
+        progress_cb=None,
+        cancel_signal: CancelSignal | None = None,
+        cancel_flags=None,
+    ):
+        _ = cancel_signal
         _ = cancel_flags
         if self._shape_pipeline is None:
             raise ModelProviderExecutionError(

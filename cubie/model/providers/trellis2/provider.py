@@ -24,6 +24,7 @@ from cubie.model.providers.manifest import (
     dependency_local_paths,
     require_component_local_path,
 )
+from cubie.vram.cancel import CancelSignal
 
 
 class MockTrellis2Provider:
@@ -69,7 +70,15 @@ class MockTrellis2Provider:
             {"name": "material", "weight": 0.35},
         ]
 
-    async def run_batch(self, images, options, progress_cb=None, cancel_flags=None):
+    async def run_batch(
+        self,
+        images,
+        options,
+        progress_cb=None,
+        cancel_signal: CancelSignal | None = None,
+        cancel_flags=None,
+    ):
+        _ = cancel_signal
         _ = cancel_flags
         failure_stage = self.normalize_failure_stage(options.get("mock_failure_stage"))
         for stage_name in ("ss", "shape", "material"):
@@ -230,7 +239,15 @@ class Trellis2Provider:
             {"name": "material", "weight": 0.35},
         ]
 
-    async def run_batch(self, images, options, progress_cb=None, cancel_flags=None):
+    async def run_batch(
+        self,
+        images,
+        options,
+        progress_cb=None,
+        cancel_signal: CancelSignal | None = None,
+        cancel_flags=None,
+    ):
+        _ = cancel_signal
         _ = cancel_flags
         if self._pipeline is None:
             raise ModelProviderExecutionError(

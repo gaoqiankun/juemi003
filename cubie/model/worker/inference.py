@@ -4,7 +4,7 @@ from typing import Any, Awaitable, Callable
 
 from cubie.model import GenerationResult, StageProgress
 from cubie.model.worker import log_cuda_memory_snapshot, looks_like_worker_crash
-from cubie.vram import InferenceAllocation
+from cubie.vram import CancelSignal, InferenceAllocation
 
 
 class InferenceMixin:
@@ -38,6 +38,7 @@ class InferenceMixin:
         batch: list[object],
         options: dict[str, Any],
         progress_cb: Callable[[StageProgress], Awaitable[None] | None] | None,
+        cancel_signal: CancelSignal | None = None,
     ) -> list[GenerationResult]:
         if self._evicting:
             raise RuntimeError(f"model {self.model_id} is evicting")
@@ -58,6 +59,7 @@ class InferenceMixin:
                 prepared_inputs=batch,
                 options=options,
                 progress_cb=progress_cb,
+                cancel_signal=cancel_signal,
             )
         except Exception as exc:
             if looks_like_worker_crash(exc):
@@ -80,12 +82,14 @@ class InferenceMixin:
         batch: list[object],
         options: dict[str, Any],
         progress_cb: Callable[[StageProgress], Awaitable[None] | None] | None,
+        cancel_signal: CancelSignal | None = None,
     ) -> list[GenerationResult]:
         # Backward-compatible alias; allocation lifecycle now lives in pipeline lease.
         results = await self.run_batch(
             batch=batch,
             options=options,
             progress_cb=progress_cb,
+            cancel_signal=cancel_signal,
         )
         await self.apply_successful_inference_measurement()
         self.empty_cuda_cache()
