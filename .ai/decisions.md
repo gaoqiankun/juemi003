@@ -5,6 +5,26 @@
 
 ---
 
+## 2026-05-26
+
+- **D-VRAM-3 — OOM 自愈不覆盖「请求者自身膨胀」型 OOM(观察,非新决策)**(plan: `2026-05-15-vram-oom-hardening.md` M5):
+  M5 部署后真实 OOM 暴露 D-VRAM-1 驱逐策略的结构性边界:`evict_idle_peers_on`
+  只驱逐**同卡 peer**,`empty_cache` 只归还 **cached** 块。当 OOM 由请求者**自己
+  进程的 allocated(活引用)** 膨胀导致时(实测 step1x3d 单进程占 46.98 GiB / 45.04
+  allocated,权重仅 17.6 GiB),无 peer 可驱逐 + cache 几乎为空 → 自愈链全失效,
+  二次 OOM `fail`。这不是 M3.1/M3.2 的退化(retry 引擎正确触发、无 invalid
+  transition),而是设计前提(压力来自 peer)不成立的场景。
+  影响:M3.3(provider 漏引用清理)从「条件触发」转为**待 deploy `--query-compute-apps`
+  数据判定 A(漏引用)vs B(真实峰值)** 后决定;调试时按 `cubie_oom_retry_total`
+  outcome + 进程占用明细区分(见 `.ai/troubleshooting.md` §显存 OOM)。
+
+- **跨卡放置缺口(观察,待立项)**(plan 同上 M5,Out of Scope):
+  deploy 机为 2× RTX A6000(各 ~47.4 GiB),实测所有模型挤 GPU0、GPU1 闲置;
+  GPU0 OOM 时 GPU1 还有 ~47 GiB 空。`request_weight` 设计上「不传 device_id 自选
+  最优设备」,实际未把负载铺到 GPU1。根因(只暴露 device0 / 放置策略 prefer
+  device0 / 其他)**调查中**,可能另开 plan。记此条供后续调试与排障引用,
+  当前不预设解决方案。
+
 ## 2026-05-15
 
 - **D-VRAM-1 — 运行时 OOM 必须先驱逐再 bump lease**（plan: `2026-05-15-vram-oom-hardening.md` M2/M3.2）：

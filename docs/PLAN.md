@@ -1,6 +1,18 @@
 # Cubie 3D 规划 V3 — vLLM Omni 启发的阶段解耦推理服务
 
-> 最后更新：基于 TRELLIS2 官方推理实现校准
+> ⚠️ **历史规划文档(项目初期)。** 本文是 Cubie 立项时的 V3 设计规划,记录的
+> 目录结构(`engine/` `stages/` `storage/`)、`from_pretrained` provider 接口、
+> `model_provider` 配置字符串、双 Dockerfile、24GB 单卡基准等,**已被 2026-05
+> v0.2 域驱动重构 + manifest 系统全面取代**。
+>
+> **系统现状以下列文档为准**:
+> - 整体架构 / 模块组织 → `.ai/snapshot.md`
+> - 显存管理 → `docs/vram-management.md` + `.ai/vram-management-design.md`
+> - v0.2 重构诊断与目标 → `.ai/architecture-audit-2026-05.md`
+>
+> 本文保留作为设计意图与 rationale 的历史溯源,**不作为现行实现的索引**。
+>
+> 最后更新:基于 TRELLIS2 官方推理实现校准(项目初期)
 
 ---
 

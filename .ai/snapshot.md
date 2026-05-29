@@ -1,6 +1,6 @@
 # Project Snapshot
 
-Last updated: 2026-05-15
+Last updated: 2026-05-26
 
 ## Overview
 
@@ -138,6 +138,26 @@ All helpers use keyword-only or positional-only params (no ContextVar; D29 decis
   - `cubie_vram_observed_mb` gauge (labels: model, kind)
   - `record_vram_observation(model, kind, peak_mb, manifest_mb)`: peak → gauge; peak > manifest → counter++; manifest_mb=None shorts drift logic
 
+## VRAM OOM Hardening (vram-oom-hardening M1–M5, May 15–26)
+
+Triggered by a 2026-05-15 prod OOM where step1x3d inference failed and logs exposed: illegal state transition (`gpu_shape → gpu_queued`), OOM retry that bumped the lease but never evicted, and multi-model pile-up on one card. Goal: restore the designed "evict idle peer → bump lease → retry once → succeed-or-fail-cleanly" self-heal.
+
+**Done & committed (dev ahead of main, commits b038ea1…d520a13)**:
+- **M3.1 state-machine retry boundary**: `GPUStage.run` split into `_setup_and_acquire_slot` / `run_inference_only` / `_release_slot`; `run_with_inference_retry(retry_handler=...)` lets the caller retry only the inference kernel (not setup/acquire). `transition_to(same_status)` → true noop; GPU progress monotonic via `_GPU_STATUS_ORDER`; `oom_retry` event emitted without status change.
+- **M3.2 runtime eviction**: D-VRAM-1 order in `cubie/task/pipeline/gpu_stage.py` — `resolve_oom_bump_target_mb → empty_cuda_cache → evict_idle_peers_on (same-card idle peers) → [no_peer→metric, keep going] → apply_oom_bump_target_mb (process-local hint, no DB/manifest write) → bump_and_retry_once → retry run_inference_only once`. New `cubie_oom_retry_total{outcome=success|fail|no_peer}` counter.
+- **M4 integration coverage**: state-machine / fail / no_peer-then-success / end-to-end repro covered by existing tests (no new e2e file). Test baseline 310 passed.
+
+**M5 deploy validation (2026-05-26, in progress)**:
+- Hardware reality: deploy machine is **2× RTX A6000 (49140 MiB ≈ 47.4 GiB each)**, NOT a single card.
+- AC5.1 PASS — under a real prod OOM the retry engine engaged cleanly, **no `invalid transition`**, task exited `failed`.
+- AC5.2 not met (not a regression) — the OOM was caused by the **requester's own process holding 46.98 GiB (45.04 GiB allocated/live, ~1 GiB cached)** on GPU0 while GPU1 sat empty. Eviction found no peer (single model on card) and `empty_cache` can't reclaim live allocations → self-heal structurally cannot help this case.
+
+**Open (under investigation, NOT decided design)**:
+- **Root cause A vs B**: provider reference leak (M3.3) vs genuine inference peak too big for a 47.4 GiB card. Pending deploy `nvidia-smi --query-compute-apps` after task ends. M3.3 stays conditional.
+- **Cross-card placement gap**: all models pile on GPU0, GPU1 idle; allocator's multi-GPU placement not effective. Root cause TBD; likely a separate plan. Was explicitly out-of-scope for vram-oom-hardening (single-card focus).
+
+See `docs/vram-management.md` §6/§10, `.ai/vram-management-design.md` §3.5, `.ai/decisions.md` D-VRAM-1/2.
+
 ## Package Organization (v0.2 Final)
 
 ### `core/` — Shared Infrastructure
@@ -151,10 +171,14 @@ Config, pagination, security, observability, GPU detection, HuggingFace utilitie
 
 State machine: `QUEUED → PREPROCESSING → GPU_QUEUED → GPU_SS → GPU_SHAPE → GPU_MATERIAL → EXPORTING → UPLOADING → SUCCEEDED`. Crash recovery: QUEUED/PREPROCESSING → re-enqueue; GPU+ → force FAILED.
 
+**Monotonicity (vram-oom-hardening M3.1, May 16)**: `transition_to(same_status)` is a true noop (no event, no `updated_at` bump); GPU progress callbacks are filtered by `_GPU_STATUS_ORDER` so a retry cannot replay an earlier sub-status. OOM retry emits an `oom_retry` update event WITHOUT changing status — no `gpu_shape → gpu_queued` regression.
+
 ### `vram/` — GPU Memory Management
 **`allocator/` (8 Mixin)**: ConfigMixin, WeightMixin, InferenceMixin, BookingMixin, EvictionMixin, ProbeMixin, MetricsMixin. All 25+ instance attrs in __init__. C901 fixes applied. Allocator-registry sync bug fixed via listener pattern + stale-entry guard.
 
-Other: probe.py, helpers.py.
+`EvictionMixin.evict_idle_peers_on(*, device_id, requester_model_id)`: public runtime-OOM entry — evicts same-card idle peers (LRU, excludes requester / inference_busy / evicting), returns evicted model_ids (empty = no peer). `ProbeMixin` maintains external-baseline via pynvml probe (skipped while inference in flight).
+
+Other: probe.py (pynvml free-memory probe), helpers.py.
 
 ### `model/` — Model Lifecycle & Providers
 - **`manifest/`** (NEW, M1): Schema + parser + inheritance + types + migration utilities

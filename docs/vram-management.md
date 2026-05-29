@@ -330,6 +330,24 @@ lease 块内 worker.run_batch() 抛 torch.cuda.OutOfMemoryError
 - **一次机会**: 不做无限重试。如果 bump 后还 OOM,说明估算修正幅度不够,
   任务失败抛给上层,通过 drift metric 暴露 manifest hint 偏低或 provider
   中间状态未释放的问题。
+- **可观测**: retry 路径在 `cubie_oom_retry_total{outcome=success|fail|no_peer}`
+  打点。`no_peer` = 同卡没有可驱逐的 idle peer(降级继续 bump 重试);
+  `success` / `fail` = 重试后成功 / 二次 OOM 退场。
+
+### 驱逐的结构性局限(2026-05-26 真实 OOM 暴露)
+
+`evict_idle_peers_on` 只能驱逐**同卡的其他 idle 模型**。当 OOM 的成因是
+**请求者自己进程的显存膨胀**(而非 peer 占用)时,这套自愈救不了:
+
+1. 同卡只有请求者一个模型 → 无 peer 可驱逐 → 走 `no_peer` 降级。
+2. `empty_cache` 只能归还 torch 的 **cached(reserved-but-unallocated)** 块;
+   若膨胀是 **allocated(活引用)** tensor(provider 中间状态未释放 / 推理峰值
+   本身就大),empty_cache 释放不出来 → bump+retry 后仍 OOM(`fail`)。
+
+实测案例:单卡 47.4 GiB,step1x3d 进程占 46.98 GiB(其中 45.04 GiB allocated,
+仅 ~1 GiB cached),权重才 17.6 GiB —— 多出的 ~27 GiB 是活引用。此时自愈链
+(empty_cache + evict + bump)全部无效。根因(provider 漏引用 vs 真实峰值)
+仍在调查,见 §10 已知局限。
 
 ---
 
@@ -437,23 +455,35 @@ Lease 在 pipeline 层持有,新增 stage 只需要放进同一个 `async with` 
 - **单 GPU 无处迁移**: 迁移失败 = 任务失败。单卡部署接受这个行为
 - **并发任务 peak 叠加**: `max_tasks_per_slot > 1` 时两个任务的推理峰值叠加
   超出 booking,Allocator 不知道,需要运营方保守配置
+- **请求者自身膨胀型 OOM 无法自愈**: 见 §6「驱逐的结构性局限」。OOM 自愈假设
+  压力来自同卡 peer;当压力来自请求者进程自己的活引用时,evict + empty_cache
+  都无效,只能靠 provider 漏引用清理(待定 M3.3)或换更大卡 / 降 batch
+- **跨卡放置缺口(2026-05-26 发现,待查)**: 当前 deploy 机是 **2× RTX A6000
+  (各 ~47.4 GiB)**,但实测所有模型挤在 GPU0、GPU1 全程闲置,GPU0 OOM 时
+  GPU1 还有 ~47 GiB 空着。allocator 跨卡放置未生效,根因(只暴露 device0?
+  放置策略 prefer device0?)**调查中**,本文档只记录现象,不预设解决方案
 
 ---
 
 ## 11. 代码结构速查
 
+> v0.2 域驱动重构后路径(2026-05)。重构前的 `engine/` `stages/` `storage/`
+> 扁平结构已废弃,见 `.ai/architecture-audit-2026-05.md`。
+
 | 关注点 | 位置 |
 |--------|------|
-| 账本与准入 | `engine/vram_allocator.py` |
-| 模型生命周期 | `engine/model_worker.py` |
-| 加载策略 | `engine/model_scheduler.py` |
-| 任务协调 + Lease 持有 | `engine/pipeline.py`(`PipelineCoordinator`) |
-| GPU slot 调度 | `stages/gpu/scheduler.py` |
-| GPU 子进程 | `stages/gpu/worker.py` |
-| 推理执行 | `stages/gpu/stage.py` |
-| 导出(`.cpu()` 转换 + GLB) | `stages/export/stage.py` |
-| NVML 探针 | `engine/vram_probe.py` |
-| Admin 面板 | `api/server.py:get_admin_gpu_state`(路由) + `web/src/components/admin/vram-panel.tsx`(渲染) |
+| 账本与准入 | `cubie/vram/allocator/`(booking / inference / weight / config mixin) |
+| 运行时 OOM 驱逐 | `cubie/vram/allocator/eviction.py`(`evict_idle_peers_on`) |
+| NVML 探针 + external baseline | `cubie/vram/probe.py` + `cubie/vram/allocator/probe.py` |
+| 模型生命周期 + VRAM 估算 | `cubie/model/worker/`(`__init__.py` / `inference.py` / `vram_estimate.py`) |
+| 加载策略 | `cubie/model/scheduler.py` |
+| 任务协调 + Lease 持有 + OOM retry | `cubie/task/pipeline/`(`gpu_stage.py` / `execution.py`) |
+| 状态机 | `cubie/task/sequence.py` |
+| 推理执行(可独立 retry 的 run_batch 段)| `cubie/stage/gpu_stage.py`(`run_inference_only` / `run_with_inference_retry`) |
+| GPU 子进程 | `cubie/model/gpu/lifecycle.py` |
+| 导出(`.cpu()` 转换 + GLB) | `cubie/stage/export/` |
+| OOM retry metric | `cubie/core/observability/metrics.py`(`cubie_oom_retry_total{outcome}`) |
+| Admin 面板 | `cubie/api/routers/admin/` GPU 状态路由 + `web/src/components/admin/vram-panel.tsx`(渲染) |
 
 ---
 
@@ -471,4 +501,9 @@ Lease 在 pipeline 层持有,新增 stage 只需要放进同一个 `async with` 
 修订历史:
 
 - **2026-04-18** — 初版。同步记录三实体架构(2026-04-17 确定)和 InferenceLease
-  决策(2026-04-18 确定)。后者实施中。
+  决策(2026-04-18 确定)。
+- **2026-05-16** — InferenceLease 已落地;同步 OOM 自愈(先驱逐再 bump)、
+  EMA 删除(M7.1)、retry metric。
+- **2026-05-26** — §11 代码路径对齐 v0.2 域驱动结构;§6 补驱逐结构性局限
+  (真实 OOM 暴露);§10 补「请求者自身膨胀型 OOM」+「跨卡放置缺口」两条
+  已知局限(均含调查中标记)。

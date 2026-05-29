@@ -439,6 +439,11 @@ apply_oom_bump_target_mb(bump_target)
 
 ## 9. 代码映射（现状 → 目标）
 
+> ⚠️ **历史表(2026-04 lease 重构期)**。下表的 `engine/*` `stages/gpu/*` 路径在
+> 2026-05 v0.2 域驱动重构后已废弃。当前路径见 `docs/vram-management.md` §11 与
+> `.ai/snapshot.md` §VRAM OOM Hardening / §Package Organization。本表保留作为
+> lease 重构的意图记录,不再作为定位现行代码的索引。
+
 | 现有组件 | 现有职责 | 目标变化 |
 |----------|---------|---------|
 | `engine/model_registry.py` | 管理加载状态 | 改为 Model Worker 容器 |
@@ -463,6 +468,21 @@ apply_oom_bump_target_mb(bump_target)
 - 推理估算永远无法精确：manifest hint 是声明值，进程内 OOM hint 只覆盖当前
   worker 生命周期；极端 batch 仍可能超出，靠 OOM 自愈和 drift metric 暴露
 - 单 GPU 无处迁移：迁移失败后任务失败，正确行为
+- **请求者自身膨胀型 OOM 无法自愈(2026-05-26 真实 OOM 暴露)**：§3.5 的自愈链
+  (empty_cache → evict_idle_peers_on → bump)假设显存压力来自**同卡 peer 模型**。
+  当 OOM 由**请求者自己进程的活引用(allocated tensor)膨胀**导致时:同卡无 peer
+  可驱逐(走 `no_peer`),且 empty_cache 只能归还 cached 块、动不了 allocated,
+  retry 必然二次 OOM。实测:单卡 47.4 GiB,step1x3d 进程占 46.98 GiB
+  (45.04 allocated / ~1 cached),权重仅 17.6 GiB。根因(provider 漏引用 vs
+  真实峰值)**调查中**,见 `.ai/snapshot.md` §VRAM OOM Hardening。
+- **跨卡放置缺口(2026-05-26 发现,调查中)**：deploy 机为 2× RTX A6000
+  (各 ~47.4 GiB),但实测所有模型挤 GPU0、GPU1 闲置;allocator 跨卡放置未生效。
+  根因待查,可能另开 plan。`request_weight` 设计上「不传 device_id 自选最优设备」
+  (§2),实际行为与设计的偏差需核实。
+
+> retry 路径打点 `cubie_oom_retry_total{outcome=success|fail|no_peer}`
+> (`cubie/core/observability/metrics.py`),供运维区分自愈成功 / 二次 OOM 退场 /
+> 无 peer 降级三种结局。
 
 ---
 

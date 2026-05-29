@@ -2,6 +2,43 @@
 
 遇到问题时，按症状找对应章节，快速定位根因。
 
+> 注:部分章节的代码路径仍是 v0.2 重构前的旧结构(`engine/` `stages/` `storage/`),
+> 当前路径见 `.ai/snapshot.md` §Package Organization。路径整体刷新待后续。
+
+---
+
+## 后端：显存 OOM(vram-oom-hardening 后)
+
+### 任务失败 `failed_stage=gpu_run`,错误含 `CUDA out of memory`
+
+先看 metric `cubie_oom_retry_total{outcome}` 区分结局:
+
+| outcome | 含义 | 排查方向 |
+|---------|------|---------|
+| `success` | 自愈成功(驱逐 peer→bump→重试通过) | 正常兜底,无需处理;若频繁出现说明 manifest hint 偏低 |
+| `no_peer` | 同卡无 idle peer 可驱逐,走降级 bump | 该卡只有请求者一个模型;OOM 由请求者自身占用导致,驱逐救不了 |
+| `fail` | bump+retry 后二次 OOM,任务退场 | 见下方根因区分 |
+
+**关键:看错误里的进程占用明细**(`Process <pid> has X GiB memory in use ... Y GiB allocated by PyTorch`):
+- **单进程占满、allocated ≫ 权重**(如权重 17.6 GiB 但进程占 46 GiB,45 GiB allocated)
+  → 请求者自身膨胀。`empty_cache` 救不了 allocated 活引用。根因是 provider 漏引用
+  (中间 tensor 未释放)或真实峰值过大 —— 跑 `nvidia-smi --query-compute-apps` 看
+  任务结束后是否回落到「只剩权重」区分。详见 `docs/vram-management.md` §6 驱逐结构性局限。
+- **多进程分占** → peer 模型驻留,正常驱逐路径应已处理;检查 `evict_idle_peers_on` 日志
+  `oom_retry.evicted_peers`。
+
+### OOM 时另一张卡空着(GPU0 OOM / GPU1 闲置)
+
+跨卡放置缺口(2026-05-26 已知,调查中):deploy 机 2× A6000,模型都挤 GPU0。
+临时缓解:把对应模型调度到空闲卡 / 设 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`。
+根因(allocator 跨卡放置为何不生效)待查,见 `.ai/snapshot.md` §VRAM OOM Hardening。
+
+### 日志出现 `invalid transition: gpu_shape -> gpu_queued`
+
+vram-oom-hardening M3.1 后**不应再出现**。若出现说明 retry 边界被破坏(retry 重跑了
+整个 stage 而非 `run_inference_only`),检查 `cubie/task/pipeline/gpu_stage.py` 的
+retry 闭包是否只调 `run_inference_only`。
+
 ---
 
 ## 后端：测试失败

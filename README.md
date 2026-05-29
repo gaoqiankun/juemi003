@@ -41,7 +41,7 @@ docker compose up --build
 # 后端
 uv sync
 uv run python -m cubie.serve
-uv run python -m pytest tests -q       # 221 passed
+uv run python -m pytest tests -q       # 310 passed
 
 # 前端
 cd web
@@ -69,7 +69,9 @@ gen3d/
 
 ## 相关文档
 
-- [架构与设计决策](docs/PLAN.md)
+- [系统架构与现状](.ai/snapshot.md)
+- [显存管理架构](docs/vram-management.md) · [显存管理完整设计](.ai/vram-management-design.md)
+- [初期规划 V3（历史）](docs/PLAN.md)
 - [开发规范（AI Coder）](AGENTS.md)
 - [前端开发规范](web/AGENTS.md)
 
