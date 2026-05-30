@@ -94,10 +94,13 @@ class LiveScaledProviderBase(GenericModel):
         cancel_signal: CancelSignal | None = None,
         cancel_flags=None,
     ) -> list[GenerationResult]:
-        _ = cancel_signal
         _ = cancel_flags
+        if cancel_signal is not None:
+            cancel_signal.raise_if_cancelled()
         results: list[GenerationResult] = []
         for image_index, _image in enumerate(images):
+            if cancel_signal is not None:
+                cancel_signal.raise_if_cancelled()
             await asyncio.sleep(0)
             results.append(
                 self.run_single(
