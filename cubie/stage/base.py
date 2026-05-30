@@ -17,6 +17,14 @@ class StageExecutionError(RuntimeError):
         self.stage_name = stage_name
 
 
+class StageCancelled(RuntimeError):
+    def __init__(
+        self, stage_name: str, message: str = "task cancelled by client"
+    ) -> None:
+        super().__init__(message)
+        self.stage_name = stage_name
+
+
 class BaseStage(ABC):
     name: str
 

@@ -6,9 +6,9 @@ from typing import Awaitable, Callable
 
 from cubie.core.observability.metrics import increment_oom_retry_total
 from cubie.model.worker import ModelWorker, log_cuda_memory_snapshot
-from cubie.stage import BaseStage
+from cubie.stage import BaseStage, StageCancelled
 from cubie.task import RequestSequence, TaskStatus
-from cubie.vram import CancelSignal, InferenceLease
+from cubie.vram import CancelSignal, InferenceLease, OperationCancelled
 
 _GPUInferenceRunner = Callable[[], Awaitable[RequestSequence]]
 
@@ -34,6 +34,7 @@ class GPUStageMixin:
             model_id=sequence.model,
             estimate_mb=estimate_mb,
             weight_mb=model_worker.weight_vram_mb,
+            cancel_signal=cancel_signal,
         )
         model_worker.begin_task_inference()
         try:
@@ -48,7 +49,9 @@ class GPUStageMixin:
                 )
                 if self.is_terminal(sequence):
                     return sequence
-                sequence = await export_stage.run(sequence, on_update=self.publish_update)
+                sequence = await export_stage.run(
+                    sequence, on_update=self.publish_update
+                )
                 await model_worker.apply_successful_inference_measurement()
                 model_worker.empty_cuda_cache()
                 return sequence
@@ -122,6 +125,8 @@ class GPUStageMixin:
     ) -> RequestSequence:
         try:
             return await run_inference()
+        except (StageCancelled, OperationCancelled):
+            raise
         except Exception as first_error:
             from cubie.task.pipeline import looks_like_oom
 
@@ -178,12 +183,40 @@ class GPUStageMixin:
                 device_id=lease.allocation.device_id,
             )
             result = await run_inference()
+        except (StageCancelled, OperationCancelled):
+            raise
         except Exception:
             increment_oom_retry_total(outcome="fail")
             raise
 
         increment_oom_retry_total(outcome="success")
         return result
+
+    async def mark_stage_cancelled(
+        self,
+        sequence: RequestSequence,
+        *,
+        stage_name: str,
+        message: str,
+    ) -> None:
+        self._logger.info(
+            "task.processing_cancelled",
+            stage=stage_name,
+            message=message,
+        )
+        sequence.transition_to(
+            TaskStatus.CANCELLED,
+            current_stage=TaskStatus.CANCELLED.value,
+        )
+        await self.publish_update(
+            sequence,
+            "cancelled",
+            {
+                "status": sequence.status.value,
+                "stage": stage_name,
+                "message": message,
+            },
+        )
 
     async def mark_stage_failed(
         self,

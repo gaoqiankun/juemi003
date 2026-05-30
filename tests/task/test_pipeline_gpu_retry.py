@@ -29,7 +29,9 @@ class _RetryingWorker:
     weight_vram_mb = 8_000
     inference_vram_mb = 1_000
 
-    def __init__(self, *, calls: list[str] | None = None, always_oom: bool = False) -> None:
+    def __init__(
+        self, *, calls: list[str] | None = None, always_oom: bool = False
+    ) -> None:
         self._calls = calls
         self._always_oom = always_oom
         self.run_calls = 0
@@ -98,7 +100,9 @@ class _RetryingWorker:
     async def _emit(self, progress_cb, stage_name: str) -> None:
         if progress_cb is None:
             return
-        result = progress_cb(StageProgress(stage_name=stage_name, step=1, total_steps=1))
+        result = progress_cb(
+            StageProgress(stage_name=stage_name, step=1, total_steps=1)
+        )
         if inspect.isawaitable(result):
             await result
 
@@ -108,7 +112,9 @@ class _RetryingWorker:
 
 class _SingleSlotScheduler:
     def __init__(self, worker: _RetryingWorker) -> None:
-        self._slot = GPUSlot(device_id=worker.device_id, worker=cast(GPUWorkerHandle, worker))
+        self._slot = GPUSlot(
+            device_id=worker.device_id, worker=cast(GPUWorkerHandle, worker)
+        )
         self.acquire_calls = 0
         self.release_calls: list[str] = []
 
@@ -170,14 +176,18 @@ class _TaskStore:
         _ = task_id
         return None
 
-    async def update_stage_stats(self, *, model: str, stage: str, duration_seconds: float) -> None:
+    async def update_stage_stats(
+        self, *, model: str, stage: str, duration_seconds: float
+    ) -> None:
         self.stage_stats.append((model, stage, duration_seconds))
 
 
 class _Lease:
     def __init__(self, *, calls: list[str] | None = None) -> None:
         self._calls = calls
-        self.allocation = SimpleNamespace(device_id="0", inference_allocation_id="inf-1")
+        self.allocation = SimpleNamespace(
+            device_id="0", inference_allocation_id="inf-1"
+        )
         self.bump_calls: list[int] = []
         self.entered = False
         self.exited = False
@@ -196,7 +206,9 @@ class _Lease:
         if self._calls is not None:
             self._calls.append("bump")
         self.bump_calls.append(new_estimate_mb)
-        self.allocation = SimpleNamespace(device_id="0", inference_allocation_id="inf-2")
+        self.allocation = SimpleNamespace(
+            device_id="0", inference_allocation_id="inf-2"
+        )
 
 
 class _Allocator:
@@ -212,10 +224,18 @@ class _Allocator:
         self._evicted = list(evicted or [])
         self.evict_calls: list[tuple[str, str]] = []
 
-    def reserve_for_task(self, *, model_id: str, estimate_mb: int, weight_mb: int) -> _Lease:
+    def reserve_for_task(
+        self,
+        *,
+        model_id: str,
+        estimate_mb: int,
+        weight_mb: int,
+        cancel_signal=None,
+    ) -> _Lease:
         _ = model_id
         _ = estimate_mb
         _ = weight_mb
+        _ = cancel_signal
         return self._lease
 
     async def evict_idle_peers_on(
@@ -238,14 +258,21 @@ class _ExportStage(BaseStage):
         sequence: RequestSequence,
         on_update: StageUpdateHandler | None = None,
     ) -> RequestSequence:
-        sequence.transition_to(TaskStatus.EXPORTING, current_stage=TaskStatus.EXPORTING.value)
+        sequence.transition_to(
+            TaskStatus.EXPORTING, current_stage=TaskStatus.EXPORTING.value
+        )
         await self._emit_update(sequence, on_update)
-        sequence.transition_to(TaskStatus.SUCCEEDED, current_stage=TaskStatus.EXPORTING.value)
+        sequence.transition_to(
+            TaskStatus.SUCCEEDED, current_stage=TaskStatus.EXPORTING.value
+        )
         await self._emit_update(
             sequence,
             on_update,
             event="succeeded",
-            metadata={"status": sequence.status.value, "stage": TaskStatus.EXPORTING.value},
+            metadata={
+                "status": sequence.status.value,
+                "stage": TaskStatus.EXPORTING.value,
+            },
         )
         return sequence
 

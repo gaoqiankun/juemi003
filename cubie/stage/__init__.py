@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from cubie.stage.base import BaseStage, StageExecutionError, StageUpdateHandler
+from cubie.stage.base import (
+    BaseStage,
+    StageCancelled,
+    StageExecutionError,
+    StageUpdateHandler,
+)
 from cubie.stage.export.preview_renderer_service import (
     PreviewRendererService,
     PreviewRendererServiceProtocol,
@@ -16,6 +21,7 @@ __all__ = (
     "PreviewRendererService",
     "PreviewRendererServiceProtocol",
     "PreprocessStage",
+    "StageCancelled",
     "StageExecutionError",
     "StageUpdateHandler",
 )

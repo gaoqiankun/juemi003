@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from structlog.contextvars import bound_contextvars
 
-from cubie.stage import StageExecutionError
+from cubie.stage import StageCancelled, StageExecutionError
 from cubie.task import RequestSequence, TaskStatus
+from cubie.vram import OperationCancelled
 
 
 class ExecutionMixin:
@@ -17,7 +18,17 @@ class ExecutionMixin:
             stage_index = 0
             while stage_index < len(self._stages):
                 try:
-                    sequence, stage_index = await self.execute_one_stage(sequence, stage_index)
+                    sequence, stage_index = await self.execute_one_stage(
+                        sequence, stage_index
+                    )
+                except (StageCancelled, OperationCancelled) as exc:
+                    stage = self._stages[stage_index]
+                    await self.mark_stage_cancelled(
+                        sequence,
+                        stage_name=getattr(exc, "stage_name", stage.name),
+                        message=str(exc) or "task cancelled by client",
+                    )
+                    break
                 except StageExecutionError as exc:
                     await self.mark_stage_failed(
                         sequence,

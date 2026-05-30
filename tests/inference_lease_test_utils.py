@@ -25,7 +25,9 @@ class FakeModelStore:
         row = self._rows.get(model_id)
         return dict(row) if row is not None else None
 
-    async def update_model(self, model_id: str, **updates: object) -> dict[str, Any] | None:
+    async def update_model(
+        self, model_id: str, **updates: object
+    ) -> dict[str, Any] | None:
         row = self._rows.setdefault(model_id, {"id": model_id})
         row.update(updates)
         self.updates.append((model_id, dict(updates)))
@@ -137,6 +139,14 @@ class FakeRegistry:
             return None
         return self._worker
 
+    def get_runtime(self, model_name: str) -> ModelRuntime:
+        if model_name != self._worker.model_id:
+            raise RuntimeError(f"unknown model: {model_name}")
+        return self._worker.runtime
+
+    def ready_models(self) -> tuple[str, ...]:
+        return (self._worker.model_id,)
+
 
 class TrackingVRAMAllocator(VRAMAllocator):
     def __init__(self, *, device_totals_mb: dict[str, int]) -> None:
@@ -178,7 +188,9 @@ class LeaseGPUStage(BaseStage):
         sequence: RequestSequence,
         on_update: StageUpdateHandler | None = None,
     ) -> RequestSequence:
-        async def run_once(run_inference: Callable[[], Awaitable[RequestSequence]]) -> RequestSequence:
+        async def run_once(
+            run_inference: Callable[[], Awaitable[RequestSequence]]
+        ) -> RequestSequence:
             return await run_inference()
 
         return await self.run_with_inference_retry(
@@ -224,7 +236,11 @@ class LeaseGPUStage(BaseStage):
         except Exception as exc:  # pragma: no cover - exercised by OOM test
             raise StageExecutionError(TaskStatus.GPU_SS.value, str(exc)) from exc
 
-        for status in (TaskStatus.GPU_SS, TaskStatus.GPU_SHAPE, TaskStatus.GPU_MATERIAL):
+        for status in (
+            TaskStatus.GPU_SS,
+            TaskStatus.GPU_SHAPE,
+            TaskStatus.GPU_MATERIAL,
+        ):
             if status == sequence.status:
                 continue
             sequence.transition_to(status, current_stage=status.value)
@@ -246,7 +262,9 @@ class LeaseExportStage(BaseStage):
         sequence: RequestSequence,
         on_update: StageUpdateHandler | None = None,
     ) -> RequestSequence:
-        sequence.transition_to(TaskStatus.EXPORTING, current_stage=TaskStatus.EXPORTING.value)
+        sequence.transition_to(
+            TaskStatus.EXPORTING, current_stage=TaskStatus.EXPORTING.value
+        )
         await self._emit_update(sequence, on_update)
         self.observed_inference_mb.append(
             int(self._allocator.snapshot()["0"]["used_inference_vram_mb"])
@@ -255,19 +273,26 @@ class LeaseExportStage(BaseStage):
             raise StageExecutionError(TaskStatus.EXPORTING.value, "export failed")
 
         sequence.generation_result = None
-        sequence.transition_to(TaskStatus.UPLOADING, current_stage=TaskStatus.UPLOADING.value)
+        sequence.transition_to(
+            TaskStatus.UPLOADING, current_stage=TaskStatus.UPLOADING.value
+        )
         await self._emit_update(sequence, on_update)
-        sequence.transition_to(TaskStatus.SUCCEEDED, current_stage=TaskStatus.SUCCEEDED.value)
+        sequence.transition_to(
+            TaskStatus.SUCCEEDED, current_stage=TaskStatus.SUCCEEDED.value
+        )
         await self._emit_update(
             sequence,
             on_update,
             event="succeeded",
-            metadata={"status": sequence.status.value, "stage": TaskStatus.UPLOADING.value},
+            metadata={
+                "status": sequence.status.value,
+                "stage": TaskStatus.UPLOADING.value,
+            },
         )
         return sequence
 
 
-def runtime_with_worker(model_name: str, worker: ScriptedGPUWorker) -> ModelRuntime:
+def runtime_with_worker(model_name: str, worker: GPUWorkerHandle) -> ModelRuntime:
     return ModelRuntime(
         model_name=model_name,
         provider=cast(BaseModelProvider, object()),

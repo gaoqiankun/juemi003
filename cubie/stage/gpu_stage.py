@@ -17,9 +17,18 @@ from cubie.model import (
     StageProgress,
 )
 from cubie.model.gpu import GPUSlot
-from cubie.stage import BaseStage, StageExecutionError, StageUpdateHandler
+from cubie.stage import (
+    BaseStage,
+    StageCancelled,
+    StageExecutionError,
+    StageUpdateHandler,
+)
 from cubie.task import RequestSequence, TaskStatus
-from cubie.vram import CancelSignal, InternalVRAMContentionTimeoutError
+from cubie.vram import (
+    CancelSignal,
+    InternalVRAMContentionTimeoutError,
+    OperationCancelled,
+)
 
 _GPU_STATUS_ORDER: dict[TaskStatus, int] = {
     TaskStatus.GPU_SS: 1,
@@ -126,6 +135,15 @@ class GPUStage(BaseStage):
                     current_stage=sequence.current_stage,
                 )
                 return sequence
+            except StageCancelled as exc:
+                duration_seconds = time.perf_counter() - started_at
+                self._logger.info(
+                    "stage.cancelled",
+                    stage=self.name,
+                    duration_seconds=round(duration_seconds, 6),
+                    current_stage=exc.stage_name,
+                )
+                raise
             except Exception as exc:
                 duration_seconds = time.perf_counter() - started_at
                 self._logger.warning(
@@ -232,6 +250,8 @@ class GPUStage(BaseStage):
                 ),
                 cancel_signal=cancel_signal,
             )
+        except OperationCancelled as exc:
+            raise StageCancelled(sequence.current_stage or self.name) from exc
         except ModelProviderExecutionError as exc:
             raise StageExecutionError(exc.stage_name, str(exc)) from exc
 

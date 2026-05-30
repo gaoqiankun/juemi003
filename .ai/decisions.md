@@ -5,6 +5,32 @@
 
 ---
 
+## 2026-05-30
+
+- **D-VRAM-5 — GPU 阶段协作式 cancel 收尾:cancellation 成为独立终态 CANCELLED(区别于 FAILED)**(plan: `2026-05-29-vram-cancel-mechanism.md` M5):
+  GPU_SS/GPU_SHAPE/GPU_MATERIAL 执行中收到 cancel 后的完整收尾路径落地。新增
+  `cubie/stage/base.py:StageCancelled`(邻接 `StageExecutionError`,由 `cubie.stage` 导出)。
+  `GPUStage._run_batch_with_progress` 把 provider/worker 抛的 `OperationCancelled`
+  转为 `StageCancelled`;`run_with_inference_retry` 单独 catch `StageCancelled` 记
+  `stage.cancelled`(区别于 `stage.failed`)再 re-raise,slot 释放仍走原有 `finally`。
+  **OOM retry 排除**:`cubie/task/pipeline/gpu_stage.py` 的 retry_handler 两个 catch 块
+  (first-run + retry-run)在通用 `except Exception`(OOM 分类/重试)**之前**先
+  `except (StageCancelled, OperationCancelled): raise`,使 cancel 不被误当 OOM 重试
+  (不产生 `oom_retry` event/metric)。**顶层归类**:`cubie/task/pipeline/execution.py`
+  在 `StageExecutionError`(→FAILED)之前 catch `(StageCancelled, OperationCancelled)`
+  → `mark_stage_cancelled` → `transition_to(CANCELLED)` + publish `cancelled` 事件
+  (经 M2 publish 钩子 drop `_cancel_signals` 条目)。也兜底 catch 裸 `OperationCancelled`,
+  使不经 `_run_batch_with_progress` 的 allocator/lease cancel 路径同样落 CANCELLED 而非
+  FALLBACK FAILED。**状态机**:`cubie/task/sequence.py` 的 `ALLOWED_TRANSITIONS` 经验证
+  已允许 GPU_SS/GPU_SHAPE/GPU_MATERIAL → CANCELLED,**未新增 transition**。
+  **lease 释放**:inference lease 由 `pipeline/gpu_stage.py` 的 `async with lease`
+  `__aexit__` 释放,scheduler slot 由 stage `finally` 释放,cancel catch 路径**不**手动
+  二次释放(避免 double release);`reserve_for_task` 现接收 `cancel_signal` 使 lease
+  获取阶段亦可 cancel。weight allocation 属模型常驻态(非 task-specific),cancel 不释放。
+  影响:调试时 GPU 阶段 cancel 的任务终态为 `cancelled` 且 inference ledger 干净,
+  日志为 `task.processing_cancelled` / `stage.cancelled`;真实 provider 内部仍未响应
+  cancel(`_ = cancel_signal`,deploy 阶段单开 plan)。
+
 ## 2026-05-29
 
 - **D-VRAM-4 — Mock 模式下 weight VRAM hint 由 `ModelWorker.apply_mock_provider_vram_estimates` 覆盖 DB 值**(plan: `2026-05-29-vram-cancel-mechanism.md` M0):
