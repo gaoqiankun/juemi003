@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from cubie.vram.allocator import (
+    CancelSignal,
     ModelWorkerInterface,
     VRAMInsufficientError,
     WeightAllocation,
@@ -17,7 +18,9 @@ class WeightMixin:
         model_id: str,
         mb: int,
         exclude_device_ids: tuple[str, ...] = (),
+        cancel_signal: CancelSignal | None = None,
     ) -> WeightAllocation:
+        _ = cancel_signal
         normalized_model = normalize_model_name(model_id)
         required_mb = normalize_vram_mb(mb)
         excluded = {

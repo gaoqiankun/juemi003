@@ -13,7 +13,7 @@ from cubie.model.manifest import (
 from cubie.model.worker import ModelWorker
 from cubie.stage import BaseStage, StageExecutionError, StageUpdateHandler
 from cubie.task import RequestSequence, TaskStatus
-from cubie.vram import VRAMAllocator
+from cubie.vram import CancelSignal, VRAMAllocator
 
 
 class FakeModelStore:
@@ -150,12 +150,14 @@ class TrackingVRAMAllocator(VRAMAllocator):
         device_id: str,
         inference_mb: int,
         weight_mb: int,
+        cancel_signal: CancelSignal | None = None,
     ):
         allocation = await super().request_inference(
             model_id=model_id,
             device_id=device_id,
             inference_mb=inference_mb,
             weight_mb=weight_mb,
+            cancel_signal=cancel_signal,
         )
         self.requested_inference_ids.append(str(allocation.inference_allocation_id))
         return allocation

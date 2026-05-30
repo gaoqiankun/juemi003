@@ -4,6 +4,7 @@ import asyncio
 from typing import Iterable
 
 from cubie.vram.allocator import (
+    CancelSignal,
     InferenceAllocation,
     InferenceAllocationID,
     InferenceLease,
@@ -16,6 +17,11 @@ from cubie.vram.allocator import (
 )
 
 
+def _raise_if_cancelled(cancel_signal: CancelSignal | None) -> None:
+    if cancel_signal is not None:
+        cancel_signal.raise_if_cancelled()
+
+
 class InferenceMixin:
     async def request_inference(
         self,
@@ -23,6 +29,7 @@ class InferenceMixin:
         device_id: str,
         inference_mb: int,
         weight_mb: int,
+        cancel_signal: CancelSignal | None = None,
     ) -> InferenceAllocation:
         normalized_model = normalize_model_name(model_id)
         normalized_device = normalize_device_id(device_id)
@@ -50,6 +57,7 @@ class InferenceMixin:
                     required_inference_mb=required_inference_mb,
                     wait_started_at=wait_started_at,
                     loop=loop,
+                    cancel_signal=cancel_signal,
                 )
             )
             if allocation is not None:
@@ -131,10 +139,12 @@ class InferenceMixin:
         required_inference_mb: int,
         wait_started_at: float | None,
         loop: asyncio.AbstractEventLoop,
+        cancel_signal: CancelSignal | None,
     ) -> tuple[InferenceAllocation | None, float | None, bool, float]:
         wait_deadline = loop.time() + self._MIGRATION_WAIT_SECONDS
         evict_succeeded = False
         while True:
+            _raise_if_cancelled(cancel_signal)
             inference_allocation_id = self.try_book_inference(
                 model_id=normalized_model,
                 device_id=normalized_device,
@@ -160,6 +170,9 @@ class InferenceMixin:
             if evicted:
                 evict_succeeded = True
             if inference_allocation_id is not None:
+                if cancel_signal is not None and cancel_signal.is_cancelled():
+                    self.release_inference(inference_allocation_id)
+                    cancel_signal.raise_if_cancelled()
                 return (
                     InferenceAllocation(
                         inference_allocation_id=inference_allocation_id,
@@ -176,7 +189,9 @@ class InferenceMixin:
                 return None, wait_started_at, evict_succeeded, now
             if wait_started_at is None:
                 wait_started_at = now
+            _raise_if_cancelled(cancel_signal)
             await asyncio.sleep(self._INFERENCE_WAIT_SECONDS)
+            _raise_if_cancelled(cancel_signal)
 
     async def _try_book_after_idle_evictions(
         self,
@@ -215,6 +230,7 @@ class InferenceMixin:
         model_id: str,
         estimate_mb: int,
         weight_mb: int,
+        cancel_signal: CancelSignal | None = None,
     ) -> InferenceLease:
         normalized_model = normalize_model_name(model_id)
         assigned_device = self.assignment_for(normalized_model)
@@ -226,6 +242,7 @@ class InferenceMixin:
             device_id=assigned_device,
             estimate_mb=estimate_mb,
             weight_mb=weight_mb,
+            cancel_signal=cancel_signal,
         )
 
     def release_inference(self, allocation_id: InferenceAllocationID | str) -> None:
@@ -249,6 +266,7 @@ class InferenceMixin:
         model_name: str,
         device_id: str,
         inference_vram_mb: int,
+        cancel_signal: CancelSignal | None = None,
     ) -> str:
         normalized_model = normalize_model_name(model_name)
         current_weight_allocation = self._model_to_weight_alloc.get(normalized_model)
@@ -260,6 +278,7 @@ class InferenceMixin:
             device_id=device_id,
             inference_mb=inference_vram_mb,
             weight_mb=weight_mb,
+            cancel_signal=cancel_signal,
         )
         if inference_allocation.weight_allocation_id is not None:
             # Old scheduler path cannot execute migration. Roll back the migration booking.

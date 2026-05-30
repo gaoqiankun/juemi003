@@ -6,6 +6,8 @@ from typing import Awaitable, Callable, NewType, Protocol
 
 import structlog
 
+from cubie.vram.cancel import CancelSignal
+
 
 def normalize_model_name(model_name: str) -> str:
     return str(model_name).strip().lower()
@@ -55,12 +57,14 @@ class InferenceLease:
         device_id: str,
         estimate_mb: int,
         weight_mb: int,
+        cancel_signal: CancelSignal | None = None,
     ) -> None:
         self._allocator = allocator
         self._model_id = normalize_model_name(model_id)
         self._device_id = normalize_device_id(device_id)
         self._estimate_mb = normalize_vram_mb(estimate_mb)
         self._weight_mb = normalize_vram_mb(weight_mb)
+        self._cancel_signal = cancel_signal
         self._allocation: InferenceAllocation | None = None
         self._entered = False
 
@@ -70,15 +74,19 @@ class InferenceLease:
             raise RuntimeError("inference lease is not active")
         return self._allocation
 
-    async def __aenter__(self) -> "InferenceLease":
-        if self._entered:
-            raise RuntimeError("inference lease cannot be entered twice")
-        self._allocation = await self._allocator.request_inference(
+    async def _request_inference(self) -> InferenceAllocation:
+        return await self._allocator.request_inference(
             model_id=self._model_id,
             device_id=self._device_id,
             inference_mb=self._estimate_mb,
             weight_mb=self._weight_mb,
+            cancel_signal=self._cancel_signal,
         )
+
+    async def __aenter__(self) -> "InferenceLease":
+        if self._entered:
+            raise RuntimeError("inference lease cannot be entered twice")
+        self._allocation = await self._request_inference()
         self._device_id = self._allocation.device_id
         self._entered = True
         return self
@@ -88,12 +96,7 @@ class InferenceLease:
             raise RuntimeError("cannot bump a lease that is not active")
         self._allocator.release_inference(self._allocation.inference_allocation_id)
         self._estimate_mb = normalize_vram_mb(new_estimate_mb)
-        self._allocation = await self._allocator.request_inference(
-            model_id=self._model_id,
-            device_id=self._device_id,
-            inference_mb=self._estimate_mb,
-            weight_mb=self._weight_mb,
-        )
+        self._allocation = await self._request_inference()
         self._device_id = self._allocation.device_id
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
@@ -191,6 +194,7 @@ from .weight import WeightMixin  # noqa: E402
 __all__ = (
     "AcquireOutcomeCallback",
     "AcquireWaitCallback",
+    "CancelSignal",
     "DeviceBudget",
     "EvictCallback",
     "EvictionListener",
