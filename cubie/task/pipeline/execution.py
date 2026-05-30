@@ -56,6 +56,15 @@ class ExecutionMixin:
                 export_stage=export_stage,
             )
             return sequence, stage_index + 2
+        if stage.name == "gpu":
+            cancel_signal = self._register_cancel_signal(sequence.task_id)
+            sequence = await self._run_gpu_stage_directly(
+                sequence,
+                stage,
+                cancel_signal=cancel_signal,
+            )
+            return sequence, stage_index + 1
+
         sequence = await stage.run(sequence, on_update=self.publish_update)
         return sequence, stage_index + 1
 

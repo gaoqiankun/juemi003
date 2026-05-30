@@ -6,6 +6,15 @@ from structlog.contextvars import bound_contextvars
 
 from cubie.task import TaskStatus
 from cubie.task.pipeline import CancelRequestResult, PipelineListener
+from cubie.vram import CancelSignal
+
+_CANCELLING_GPU_STATUSES = frozenset(
+    {
+        TaskStatus.GPU_SS,
+        TaskStatus.GPU_SHAPE,
+        TaskStatus.GPU_MATERIAL,
+    }
+)
 
 
 class LifecycleMixin:
@@ -32,6 +41,7 @@ class LifecycleMixin:
         if not self._started:
             return
         await self.run_stage_lifecycle("stop")
+        self._cancel_signals.clear()
         self._started = False
 
     @property
@@ -41,6 +51,17 @@ class LifecycleMixin:
     @property
     def queue_capacity(self) -> int:
         return self._worker_count + self._queue_max_size
+
+    def _register_cancel_signal(self, task_id: str) -> CancelSignal:
+        signal = CancelSignal()
+        self._cancel_signals[task_id] = signal
+        return signal
+
+    def _cancel_signal_for_task(self, task_id: str) -> CancelSignal | None:
+        return self._cancel_signals.get(task_id)
+
+    def _drop_cancel_signal(self, task_id: str) -> None:
+        self._cancel_signals.pop(task_id, None)
 
     async def cancel_task(self, task_id: str) -> CancelRequestResult:
         sequence = await self._task_store.get_task(task_id)
@@ -52,6 +73,17 @@ class LifecycleMixin:
             TaskStatus.CANCELLED,
         }:
             return CancelRequestResult(outcome="already_terminal", sequence=sequence)
+        if sequence.status in _CANCELLING_GPU_STATUSES:
+            signal = self._cancel_signal_for_task(task_id)
+            if signal is None:
+                return CancelRequestResult(outcome="not_cancellable", sequence=sequence)
+            signal.cancel()
+            with bound_contextvars(task_id=sequence.task_id):
+                self._logger.info(
+                    "task.cancelling",
+                    requested_from_status=sequence.status.value,
+                )
+            return CancelRequestResult(outcome="cancelling", sequence=sequence)
         if sequence.status != TaskStatus.GPU_QUEUED:
             return CancelRequestResult(outcome="not_cancellable", sequence=sequence)
 

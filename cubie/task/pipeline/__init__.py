@@ -8,7 +8,7 @@ import structlog
 from cubie.model import ModelRegistry
 from cubie.stage import BaseStage
 from cubie.task import RequestSequence, TaskStore
-from cubie.vram import VRAMAllocator
+from cubie.vram import CancelSignal, VRAMAllocator
 
 PipelineListener = Callable[
     [RequestSequence, str, dict[str, Any]],
@@ -83,3 +83,4 @@ class PipelineCoordinator(
         self._worker_count = max(int(worker_count), 1)
         self._queue_max_size = max(int(queue_max_size), 0)
         self._started = False
+        self._cancel_signals: dict[str, CancelSignal] = {}

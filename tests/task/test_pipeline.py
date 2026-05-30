@@ -597,6 +597,90 @@ def test_pipeline_records_cancelled_event_for_gpu_queued_task(tmp_path: Path) ->
             assert events[-1]["event"] == "cancelled"
             assert events[-1]["metadata"]["status"] == "cancelled"
             assert events[-1]["metadata"]["current_stage"] == "cancelled"
+            assert sequence.task_id not in engine._pipeline._cancel_signals  # noqa: SLF001
+        finally:
+            await engine.stop()
+            await task_store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("running_status", [TaskStatus.GPU_SS, TaskStatus.GPU_SHAPE])
+def test_pipeline_cancel_running_gpu_task_sets_cancel_signal(
+    tmp_path: Path,
+    running_status: TaskStatus,
+) -> None:
+    async def scenario() -> None:
+        task_store, artifact_store, engine = build_engine(
+            tmp_path,
+            mock_gpu_stage_delay_ms=300,
+        )
+        await task_store.initialize()
+        await artifact_store.initialize()
+        await engine.start()
+        try:
+            sequence, _ = await engine.submit_task(
+                task_type=TaskType.IMAGE_TO_3D,
+                image_url=SAMPLE_IMAGE_DATA_URL,
+                options={"resolution": 1024},
+            )
+
+            await wait_for_engine_status(
+                engine,
+                sequence.task_id,
+                running_status,
+                timeout_seconds=5.0,
+            )
+            signal = engine._pipeline._cancel_signals.get(sequence.task_id)  # noqa: SLF001
+            assert signal is not None
+
+            cancel_result = await engine.cancel_task(sequence.task_id)
+
+            assert cancel_result.outcome == "cancelling"
+            assert signal.is_cancelled() is True
+
+            await wait_for_engine_status(
+                engine,
+                sequence.task_id,
+                TaskStatus.SUCCEEDED,
+                timeout_seconds=5.0,
+            )
+            assert sequence.task_id not in engine._pipeline._cancel_signals  # noqa: SLF001
+        finally:
+            await engine.stop()
+            await task_store.close()
+
+    asyncio.run(scenario())
+
+
+def test_pipeline_removes_cancel_signal_after_gpu_failure(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        task_store, artifact_store, engine = build_engine(
+            tmp_path,
+            mock_gpu_stage_delay_ms=120,
+        )
+        await task_store.initialize()
+        await artifact_store.initialize()
+        await engine.start()
+        try:
+            sequence, _ = await engine.submit_task(
+                task_type=TaskType.IMAGE_TO_3D,
+                image_url=SAMPLE_IMAGE_DATA_URL,
+                options={
+                    "resolution": 1024,
+                    "mock_failure_stage": "gpu_shape",
+                },
+            )
+
+            current = await wait_for_engine_status(
+                engine,
+                sequence.task_id,
+                TaskStatus.FAILED,
+                timeout_seconds=5.0,
+            )
+
+            assert current.failed_stage == TaskStatus.GPU_SHAPE.value
+            assert sequence.task_id not in engine._pipeline._cancel_signals  # noqa: SLF001
         finally:
             await engine.stop()
             await task_store.close()

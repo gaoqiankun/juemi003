@@ -26,6 +26,7 @@ class PublishMixin:
         await self._task_store.update_task(sequence, event=event, metadata=payload)
         if event in {"succeeded", "failed", "cancelled"}:
             self.record_terminal_telemetry(sequence)
+            self._drop_cancel_signal(sequence.task_id)
         for listener in self._listeners:
             maybe_awaitable = listener(sequence, event, payload)
             if inspect.isawaitable(maybe_awaitable):

@@ -72,6 +72,8 @@ class GPUStage(BaseStage):
         self,
         sequence: RequestSequence,
         on_update: StageUpdateHandler | None = None,
+        *,
+        cancel_signal: CancelSignal | None = None,
     ) -> RequestSequence:
         async def run_once(run_inference: _GPUInferenceRunner) -> RequestSequence:
             return await run_inference()
@@ -80,6 +82,7 @@ class GPUStage(BaseStage):
             sequence,
             on_update=on_update,
             retry_handler=run_once,
+            cancel_signal=cancel_signal,
         )
 
     async def run_with_inference_retry(
@@ -88,6 +91,7 @@ class GPUStage(BaseStage):
         *,
         on_update: StageUpdateHandler | None = None,
         retry_handler: _GPUInferenceRetryHandler,
+        cancel_signal: CancelSignal | None = None,
     ) -> RequestSequence:
         started_at = time.perf_counter()
         with bound_contextvars(task_id=sequence.task_id):
@@ -109,6 +113,7 @@ class GPUStage(BaseStage):
                         sequence,
                         on_update=on_update,
                         run_context=run_context,
+                        cancel_signal=cancel_signal,
                     )
 
                 sequence = await retry_handler(run_inference)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import traceback
 from typing import Awaitable, Callable
 
@@ -7,7 +8,7 @@ from cubie.core.observability.metrics import increment_oom_retry_total
 from cubie.model.worker import ModelWorker, log_cuda_memory_snapshot
 from cubie.stage import BaseStage
 from cubie.task import RequestSequence, TaskStatus
-from cubie.vram import InferenceLease
+from cubie.vram import CancelSignal, InferenceLease
 
 _GPUInferenceRunner = Callable[[], Awaitable[RequestSequence]]
 
@@ -27,6 +28,7 @@ class GPUStageMixin:
         if model_worker is None:
             return await self.run_gpu_export_directly(sequence, gpu_stage, export_stage)
 
+        cancel_signal = self._register_cancel_signal(sequence.task_id)
         estimate_mb = model_worker.estimate_inference_mb(sequence.options)
         lease = self._inference_allocator.reserve_for_task(
             model_id=sequence.model,
@@ -42,6 +44,7 @@ class GPUStageMixin:
                     gpu_stage=gpu_stage,
                     model_worker=model_worker,
                     lease=lease,
+                    cancel_signal=cancel_signal,
                 )
                 if self.is_terminal(sequence):
                     return sequence
@@ -58,10 +61,27 @@ class GPUStageMixin:
         gpu_stage: BaseStage,
         export_stage: BaseStage,
     ) -> RequestSequence:
-        sequence = await gpu_stage.run(sequence, on_update=self.publish_update)
+        cancel_signal = self._register_cancel_signal(sequence.task_id)
+        sequence = await self._run_gpu_stage_directly(
+            sequence,
+            gpu_stage,
+            cancel_signal=cancel_signal,
+        )
         if self.is_terminal(sequence):
             return sequence
         return await export_stage.run(sequence, on_update=self.publish_update)
+
+    async def _run_gpu_stage_directly(
+        self,
+        sequence: RequestSequence,
+        gpu_stage: BaseStage,
+        *,
+        cancel_signal: CancelSignal,
+    ) -> RequestSequence:
+        run_kwargs: dict[str, object] = {"on_update": self.publish_update}
+        if "cancel_signal" in inspect.signature(gpu_stage.run).parameters:
+            run_kwargs["cancel_signal"] = cancel_signal
+        return await gpu_stage.run(sequence, **run_kwargs)
 
     async def run_gpu_with_oom_retry(
         self,
@@ -70,6 +90,7 @@ class GPUStageMixin:
         gpu_stage: BaseStage,
         model_worker: ModelWorker,
         lease: InferenceLease,
+        cancel_signal: CancelSignal | None = None,
     ) -> RequestSequence:
         run_with_inference_retry = getattr(gpu_stage, "run_with_inference_retry", None)
         if not callable(run_with_inference_retry):
@@ -83,11 +104,13 @@ class GPUStageMixin:
                 lease=lease,
             )
 
-        return await run_with_inference_retry(
-            sequence,
-            on_update=self.publish_update,
-            retry_handler=retry_handler,
-        )
+        retry_kwargs: dict[str, object] = {
+            "on_update": self.publish_update,
+            "retry_handler": retry_handler,
+        }
+        if "cancel_signal" in inspect.signature(run_with_inference_retry).parameters:
+            retry_kwargs["cancel_signal"] = cancel_signal
+        return await run_with_inference_retry(sequence, **retry_kwargs)
 
     async def _run_gpu_inference_with_oom_retry(
         self,
