@@ -109,6 +109,8 @@ class LiveScaledProviderBase(GenericModel):
                     image_index=image_index,
                 )
             )
+            if cancel_signal is not None:
+                cancel_signal.raise_if_cancelled()
         return results
 
     def run_single(

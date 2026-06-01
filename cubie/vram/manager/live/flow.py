@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+from cubie.vram.cancel import CancelSignal
 from cubie.vram.manager.cuda_backend import CudaBackend
 from cubie.vram.manager.scheduler import AcquireResult, ResidentManager
 from cubie.vram.manager.types import ResidencyState, normalize_model_id
@@ -60,7 +61,14 @@ class LiveFlowHarness:
         log_snapshot(self.logger, f"{label}.manager_ready", self.manager, self.backend)
 
     def run_task(
-        self, model_id: str, options: dict[str, Any], label: str
+        self,
+        model_id: str,
+        options: dict[str, Any],
+        label: str,
+        *,
+        cancel_signal: CancelSignal | None = None,
+        progress_cb: object | None = None,
+        images: list[object] | None = None,
     ) -> AcquireResult:
         result = self.acquire(model_id, options, f"{label}.acquire")
         if not result.accepted:
@@ -68,7 +76,14 @@ class LiveFlowHarness:
         provider = self.provider(model_id)
         try:
             reset_peak_memory()
-            results = asyncio.run(provider.run_batch([object()], dict(options)))
+            results = asyncio.run(
+                provider.run_batch(
+                    images or [object()],
+                    dict(options),
+                    progress_cb=progress_cb,
+                    cancel_signal=cancel_signal,
+                )
+            )
             log_snapshot(
                 self.logger,
                 f"{label}.after_run_batch_before_export",
@@ -90,6 +105,11 @@ class LiveFlowHarness:
                 mesh_is_cuda=getattr(results[0].mesh, "is_cuda", None),
             )
             return result
+        except BaseException:
+            release_mesh = getattr(provider, "release_export_mesh", None)
+            if callable(release_mesh):
+                release_mesh()
+            raise
         finally:
             self.release(model_id, f"{label}.release")
 

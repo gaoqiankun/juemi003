@@ -4,6 +4,14 @@ import asyncio
 import random
 import threading
 
+from cubie.task.sequence import RequestSequence, TaskStatus
+from cubie.vram import (
+    CancelSignal,
+    OperationCancelled,
+    VRAMAllocator,
+    VRAMInsufficientError,
+    VRAMMetricsHook,
+)
 from cubie.vram.manager.backend import BackendOOMError
 from cubie.vram.manager.scheduler import ResidentManagerExecutionError
 from cubie.vram.manager.types import DecisionKind
@@ -50,6 +58,53 @@ LONG_SEQUENCE_HIGH_OPTIONS = {
         "max_num_tokens": 70_000,
     },
 }
+
+
+class _AllocatorScenarioWorker:
+    def __init__(
+        self,
+        *,
+        allocator: VRAMAllocator,
+        model_id: str,
+        weight_allocation: object,
+        logger: object,
+        label: str,
+    ) -> None:
+        self._allocator = allocator
+        self._model_id = model_id
+        self._weight_allocation = weight_allocation
+        self._logger = logger
+        self._label = label
+        self.device_id = getattr(weight_allocation, "device_id")
+        self.weight_allocated = True
+        self.inference_busy = False
+        self.evicting = False
+        self.last_used_tick = 0
+        self.evict_calls = 0
+        self.evict_started = asyncio.Event()
+        self.allow_evict = asyncio.Event()
+        self.evict_finished = asyncio.Event()
+
+    async def evict(self) -> None:
+        self.evict_calls += 1
+        self.evicting = True
+        self._logger.event(
+            f"{self._label}.allocator_evict_started",
+            model_id=self._model_id,
+            evict_calls=self.evict_calls,
+        )
+        self.evict_started.set()
+        await self.allow_evict.wait()
+        self.weight_allocated = False
+        self._allocator.release_weight(self._weight_allocation.allocation_id)
+        self._allocator.unregister_worker(self._model_id)
+        self.evicting = False
+        self.evict_finished.set()
+        self._logger.event(
+            f"{self._label}.allocator_evict_finished",
+            model_id=self._model_id,
+            evict_calls=self.evict_calls,
+        )
 
 
 class LiveRealFlowRunner(LiveFlowHarness):
@@ -1051,6 +1106,446 @@ class LiveRealFlowRunner(LiveFlowHarness):
             loaded_weight_mb=state["loaded_weight_mb"],
         )
 
+    def scenario_cancel_during_inference(self) -> None:
+        label = "cancel_inference"
+        self.new_manager("cancel_during_inference")
+        self.run_task(TRELLIS, {}, f"{label}.seed_peer")
+        sequence = self._new_live_sequence(label, HUNYUAN, {})
+        self._transition_live_sequence(label, sequence, TaskStatus.PREPROCESSING)
+        self._transition_live_sequence(label, sequence, TaskStatus.GPU_QUEUED)
+        cancel_signal = CancelSignal()
+        progress_cb = self._cancel_progress_callback(
+            label,
+            sequence,
+            cancel_signal,
+            cancel_stage="gpu_material",
+        )
+        calls_before = list(self.require_backend().calls)
+
+        try:
+            self.run_task(
+                HUNYUAN,
+                {},
+                f"{label}.task",
+                cancel_signal=cancel_signal,
+                progress_cb=progress_cb,
+            )
+        except OperationCancelled as exc:
+            self.logger.exception(
+                f"{label}.provider_operation_cancelled",
+                exc,
+                stage_stats=self.provider(HUNYUAN).last_run_stats,
+            )
+            self._transition_live_sequence(
+                label,
+                sequence,
+                TaskStatus.CANCELLED,
+                error_message=str(exc),
+            )
+        else:
+            self._assert_live(f"{label}.provider_cancelled", False)
+
+        log_snapshot(
+            self.logger,
+            f"{label}.after_cancel_release",
+            self.require_manager(),
+            self.require_backend(),
+            cancel_requested=cancel_signal.is_cancelled(),
+        )
+        self._assert_live(
+            f"{label}.terminal_cancelled",
+            sequence.status is TaskStatus.CANCELLED,
+            status=sequence.status.value,
+        )
+        self._assert_live(
+            f"{label}.inference_ledger_released",
+            self._device_inference_mb() == 0,
+            actual_mb=self._device_inference_mb(),
+        )
+        self._assert_live(
+            f"{label}.requester_returned_idle",
+            self._single_residency(HUNYUAN).state.value == "resident_idle",
+            residency=self._single_residency(HUNYUAN),
+        )
+        self._assert_live(
+            f"{label}.peer_still_resident",
+            self._single_residency(TRELLIS).state.value == "resident_idle"
+            and TRELLIS in self.require_backend().loaded_weights,
+            residency=self._single_residency(TRELLIS),
+            loaded_weights=sorted(self.require_backend().loaded_weights),
+        )
+        calls_after = self.require_backend().calls[len(calls_before) :]
+        self._assert_live(
+            f"{label}.cancel_did_not_evict_peer",
+            f"release-weight:{TRELLIS}" not in calls_after,
+            calls_after=calls_after,
+        )
+        self.logger.event(
+            f"{label}.conclusion",
+            terminal_status=sequence.status.value,
+            peer_preserved=True,
+            inference_ledger_mb=self._device_inference_mb(),
+            provider_cancel_check="post_image_run_batch",
+        )
+
+    def scenario_cancel_during_allocator_wait(self) -> None:
+        asyncio.run(self._scenario_cancel_during_allocator_wait_async())
+
+    async def _scenario_cancel_during_allocator_wait_async(self) -> None:
+        label = "cancel_allocator_wait"
+        allocator = self._new_allocator(label, total_mb=12_000)
+        allocator._INFERENCE_WAIT_SECONDS = 0.01  # noqa: SLF001
+        allocator._MIGRATION_WAIT_SECONDS = 1.0  # noqa: SLF001
+        sequence = self._new_live_sequence(label, "allocator-waiter", {})
+        self._transition_live_sequence(label, sequence, TaskStatus.PREPROCESSING)
+        self._transition_live_sequence(label, sequence, TaskStatus.GPU_QUEUED)
+
+        blocker_weight = await allocator.request_weight("allocator-blocker", 1_000)
+        waiter_weight = await allocator.request_weight("allocator-waiter", 1_000)
+        blocker_inference = await allocator.request_inference(
+            model_id="allocator-blocker",
+            device_id=blocker_weight.device_id,
+            inference_mb=8_500,
+            weight_mb=1_000,
+        )
+        self._log_allocator_snapshot(label, allocator, step="blocker_holds_inference")
+
+        cancel_signal = CancelSignal()
+        task = asyncio.create_task(
+            allocator.request_inference(
+                model_id="allocator-waiter",
+                device_id=waiter_weight.device_id,
+                inference_mb=1_000,
+                weight_mb=1_000,
+                cancel_signal=cancel_signal,
+            )
+        )
+        await asyncio.sleep(allocator._INFERENCE_WAIT_SECONDS / 2)  # noqa: SLF001
+        self._log_allocator_snapshot(label, allocator, step="wait_loop_before_cancel")
+        loop = asyncio.get_running_loop()
+        cancelled_at = loop.time()
+        self.logger.event(
+            f"{label}.cancel_requested",
+            status=sequence.status.value,
+            inference_wait_seconds=allocator._INFERENCE_WAIT_SECONDS,  # noqa: SLF001
+        )
+        cancel_signal.cancel()
+
+        try:
+            await asyncio.wait_for(
+                task,
+                timeout=allocator._INFERENCE_WAIT_SECONDS + 0.25,  # noqa: SLF001
+            )
+        except OperationCancelled as exc:
+            cancel_latency_s = loop.time() - cancelled_at
+            self.logger.exception(
+                f"{label}.operation_cancelled",
+                exc,
+                cancel_latency_s=cancel_latency_s,
+            )
+            self._transition_live_sequence(
+                label,
+                sequence,
+                TaskStatus.CANCELLED,
+                error_message=str(exc),
+            )
+        else:
+            self._assert_live(f"{label}.request_cancelled", False)
+
+        snapshot = allocator.snapshot()["0"]
+        inference_models = set(snapshot["inference_allocation_models"].values())
+        self._log_allocator_snapshot(
+            label,
+            allocator,
+            step="after_cancel",
+            cancel_latency_s=cancel_latency_s,
+            inference_models=sorted(inference_models),
+        )
+        self._assert_live(
+            f"{label}.terminal_cancelled",
+            sequence.status is TaskStatus.CANCELLED,
+            status=sequence.status.value,
+        )
+        self._assert_live(
+            f"{label}.cancel_latency_within_wait",
+            cancel_latency_s <= allocator._INFERENCE_WAIT_SECONDS + 0.1,  # noqa: SLF001
+            cancel_latency_s=cancel_latency_s,
+            inference_wait_seconds=allocator._INFERENCE_WAIT_SECONDS,  # noqa: SLF001
+        )
+        self._assert_live(
+            f"{label}.no_waiter_inference_booking",
+            "allocator-waiter" not in inference_models,
+            snapshot=snapshot,
+        )
+
+        allocator.release_inference(blocker_inference.inference_allocation_id)
+        allocator.release_weight(waiter_weight.allocation_id)
+        allocator.release_weight(blocker_weight.allocation_id)
+        self._log_allocator_snapshot(label, allocator, step="after_cleanup")
+        self.logger.event(
+            f"{label}.conclusion",
+            terminal_status=sequence.status.value,
+            cancel_latency_s=cancel_latency_s,
+            residual_waiter_booking=False,
+        )
+
+    def scenario_cancel_during_load(self) -> None:
+        asyncio.run(self._scenario_cancel_during_load_async())
+
+    async def _scenario_cancel_during_load_async(self) -> None:
+        label = "cancel_load"
+        allocator = self._new_allocator(label, total_mb=12_000)
+        sequence = self._new_live_sequence(label, "load-requester", {})
+        self._transition_live_sequence(label, sequence, TaskStatus.PREPROCESSING)
+        self._transition_live_sequence(label, sequence, TaskStatus.GPU_QUEUED)
+
+        victim_weight = await allocator.request_weight("load-victim", 9_000)
+        victim_worker = _AllocatorScenarioWorker(
+            allocator=allocator,
+            model_id="load-victim",
+            weight_allocation=victim_weight,
+            logger=self.logger,
+            label=label,
+        )
+        allocator.register_worker("load-victim", victim_worker)
+        self._log_allocator_snapshot(label, allocator, step="victim_resident")
+
+        cancel_signal = CancelSignal()
+        task = asyncio.create_task(
+            allocator.request_weight(
+                "load-requester",
+                2_000,
+                cancel_signal=cancel_signal,
+            )
+        )
+        await asyncio.wait_for(victim_worker.evict_started.wait(), timeout=0.5)
+        self.logger.event(
+            f"{label}.cancel_requested",
+            status=sequence.status.value,
+            phase="weight_evict_in_progress",
+        )
+        cancel_signal.cancel()
+        await asyncio.sleep(0)
+        self._assert_live(
+            f"{label}.request_waits_for_evict",
+            not task.done(),
+            task_done=task.done(),
+        )
+
+        allocation = None
+        terminal_decision = "unknown"
+        victim_worker.allow_evict.set()
+        try:
+            allocation = await asyncio.wait_for(task, timeout=0.5)
+            cancel_signal.raise_if_cancelled()
+        except OperationCancelled as exc:
+            terminal_decision = "cancelled_after_weight_evict"
+            if allocation is not None:
+                allocator.release_weight(allocation.allocation_id)
+            self.logger.exception(
+                f"{label}.operation_cancelled",
+                exc,
+                terminal_decision=terminal_decision,
+            )
+            self._transition_live_sequence(
+                label,
+                sequence,
+                TaskStatus.CANCELLED,
+                error_message=str(exc),
+            )
+        except VRAMInsufficientError as exc:
+            if cancel_signal.is_cancelled():
+                terminal_decision = "cancelled_after_vram_insufficient"
+                self.logger.exception(
+                    f"{label}.cancel_preferred_over_vram_insufficient",
+                    exc,
+                    terminal_decision=terminal_decision,
+                )
+                self._transition_live_sequence(
+                    label,
+                    sequence,
+                    TaskStatus.CANCELLED,
+                    error_message="operation cancelled",
+                )
+            else:
+                terminal_decision = "failed_vram_insufficient"
+                self.logger.exception(
+                    f"{label}.vram_insufficient",
+                    exc,
+                    terminal_decision=terminal_decision,
+                )
+                self._transition_live_sequence(
+                    label,
+                    sequence,
+                    TaskStatus.FAILED,
+                    error_message=str(exc),
+                )
+        else:
+            terminal_decision = "succeeded_unexpectedly"
+            self._assert_live(f"{label}.cancelled_after_load", False)
+
+        snapshot = allocator.snapshot()["0"]
+        self._log_allocator_snapshot(
+            label,
+            allocator,
+            step="after_terminal",
+            terminal_decision=terminal_decision,
+            evict_finished=victim_worker.evict_finished.is_set(),
+            evict_calls=victim_worker.evict_calls,
+        )
+        self._assert_live(
+            f"{label}.terminal_cancelled",
+            sequence.status is TaskStatus.CANCELLED,
+            status=sequence.status.value,
+            terminal_decision=terminal_decision,
+        )
+        self._assert_live(
+            f"{label}.evict_completed_before_cancel_observed",
+            victim_worker.evict_finished.is_set(),
+            evict_calls=victim_worker.evict_calls,
+        )
+        self._assert_live(
+            f"{label}.no_requester_weight_booking",
+            "load-requester" not in snapshot["allocations"],
+            snapshot=snapshot,
+        )
+        self.logger.event(
+            f"{label}.conclusion",
+            terminal_status=sequence.status.value,
+            terminal_decision=terminal_decision,
+            weight_allocator_signal_behavior=(
+                "request_weight accepts cancel_signal but does not raise while "
+                "awaiting evict; scenario checks the signal immediately after "
+                "the evict/load await returns and releases the requester weight"
+            ),
+        )
+
+    def _new_live_sequence(
+        self,
+        label: str,
+        model_id: str,
+        options: dict[str, object],
+    ) -> RequestSequence:
+        sequence = RequestSequence.new_task(
+            model=model_id,
+            input_url=f"live://{label}",
+            options=dict(options),
+        )
+        self.logger.event(
+            f"{label}.state_created",
+            task_id=sequence.task_id,
+            status=sequence.status.value,
+            current_stage=sequence.current_stage,
+            model_id=model_id,
+        )
+        return sequence
+
+    def _transition_live_sequence(
+        self,
+        label: str,
+        sequence: RequestSequence,
+        status: TaskStatus,
+        *,
+        current_stage: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        previous = sequence.status
+        sequence.transition_to(
+            status,
+            current_stage=current_stage,
+            error_message=error_message,
+        )
+        self.logger.event(
+            f"{label}.state_transition",
+            task_id=sequence.task_id,
+            from_status=previous.value,
+            to_status=sequence.status.value,
+            current_stage=sequence.current_stage,
+            error_message=sequence.error_message,
+        )
+
+    def _cancel_progress_callback(
+        self,
+        label: str,
+        sequence: RequestSequence,
+        cancel_signal: CancelSignal,
+        *,
+        cancel_stage: str,
+    ):
+        status_by_stage = {
+            "gpu_ss": TaskStatus.GPU_SS,
+            "gpu_shape": TaskStatus.GPU_SHAPE,
+            "gpu_material": TaskStatus.GPU_MATERIAL,
+        }
+
+        def callback(progress) -> None:
+            stage_name = getattr(progress, "stage_name", "")
+            status = status_by_stage.get(stage_name)
+            if status is not None and sequence.status is not status:
+                self._transition_live_sequence(
+                    label,
+                    sequence,
+                    status,
+                    current_stage=stage_name,
+                )
+            if stage_name == cancel_stage and not cancel_signal.is_cancelled():
+                self.logger.event(
+                    f"{label}.cancel_requested",
+                    status=sequence.status.value,
+                    current_stage=sequence.current_stage,
+                )
+                cancel_signal.cancel()
+
+        return callback
+
+    def _new_allocator(self, label: str, *, total_mb: int) -> VRAMAllocator:
+        allocator = VRAMAllocator(device_totals_mb={"0": total_mb})
+
+        def acquire_outcome(*, device: str, outcome: str) -> None:
+            self.logger.event(
+                f"{label}.allocator_event",
+                kind="acquire_outcome",
+                device=device,
+                outcome=outcome,
+            )
+
+        def acquire_wait(*, device: str, wait_seconds: float) -> None:
+            self.logger.event(
+                f"{label}.allocator_event",
+                kind="acquire_wait",
+                device=device,
+                wait_seconds=wait_seconds,
+            )
+
+        def evict(*, device: str, result: str) -> None:
+            self.logger.event(
+                f"{label}.allocator_event",
+                kind="evict",
+                device=device,
+                result=result,
+            )
+
+        allocator.set_metrics_hook(
+            VRAMMetricsHook(
+                on_acquire_outcome=acquire_outcome,
+                on_acquire_wait=acquire_wait,
+                on_evict=evict,
+            )
+        )
+        return allocator
+
+    def _log_allocator_snapshot(
+        self,
+        label: str,
+        allocator: VRAMAllocator,
+        **extra,
+    ) -> None:
+        self.logger.event(
+            f"{label}.allocator_snapshot",
+            snapshot=allocator.snapshot(),
+            **extra,
+        )
+
     def _device_inference_mb(self) -> int:
         return self.require_manager().devices[0].inference_mb
 
@@ -1089,4 +1584,7 @@ ALL_SCENARIOS = [
     "weight_load_oom_recovery",
     "weight_load_retry_also_oom",
     "long_sequence_ledger_drift",
+    "cancel_during_inference",
+    "cancel_during_allocator_wait",
+    "cancel_during_load",
 ]
